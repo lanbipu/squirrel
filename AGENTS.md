@@ -19,7 +19,7 @@ This repository is a personal ultra-low-latency macOS customization of [rime/squ
 ```bash
 # Full native arm64 compile, thin bundle assembly, inside-out ad-hoc codesign,
 # atomic deploy to ~/Library/Input Methods/Squirrel.app, LaunchServices registration,
-# and rime_deployer --build:
+# rime_deployer --build, and Google Drive custom_dicts_backup/ sync:
 ./scripts/build-deploy-local.sh
 
 # Build & verify build/arm64/Squirrel.app only (no deploy):
@@ -55,13 +55,13 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
 - **`sources/SquirrelApplicationDelegate.swift`**:
   - Moves `setupRime()`, `startRime(fullCheck: false)`, and `loadSettings()` into `applicationWillFinishLaunching`, sets `UNUserNotificationCenter.current().delegate = self`, and fixes notification authorization/delivery race.
   - Defers `updateController` (`lazy var`) to `applicationDidFinishLaunching` so Sparkle never blocks startup.
-  - Adds idempotent `shutdownRime()` (`isRimeRunning` guard), `loadedSchemaID` deduplication, proper removal of `workspaceObservers` and `distributedObservers`, `clearLaunchRecord()` on clean exit, and zero-alloc main-thread fast path in `updateStatusIcon` gated by `showStatusIcon`.
+  - Adds idempotent `shutdownRime()` (`isRimeRunning` guard), `isRimeRunning`-guarded `cleanup_all_sessions()` in `applicationShouldTerminate`, `loadedSchemaID` deduplication, proper removal of `workspaceObservers` and `distributedObservers`, `clearLaunchRecord()` on clean exit, and zero-alloc main-thread fast path in `updateStatusIcon` gated by `showStatusIcon`.
 - **`sources/SquirrelInputController.swift`**:
   - Masks `modifierFlags` with `.deviceIndependentFlagsMask`; caches `lastClientObject` to avoid repeated `bundleIdentifier()` IPC per keystroke; keeps `panel.inputController` synchronized.
-  - Translates per-flag modifier keycodes via `SquirrelKeycode.modifierKeycode(for:eventKeyCode:)` (fixes remote-desktop `keyCode == 0` and right-side modifiers); skips redundant `rimeUpdate()` on pure Command modifier transitions.
-  - Fixes UTF-8 boundary safety in `moveCaret` via `safeIndex(in:utf8Offset:)`.
+  - Translates per-flag modifier keycodes via `SquirrelKeycode.modifierKeycode(for:eventKeyCode:)` (fixes remote-desktop `keyCode == 0` and right-side modifiers); tracks `anyHandled` in `.flagsChanged` so unhandled pure Command transitions skip redundant `rimeUpdate()` while Command-bound schemas still refresh UI.
+  - Fixes UTF-8 boundary safety in `moveCaret` and `rimeUpdate` via `internal static func safeIndex(in:utf8Offset:)`.
   - Caches `syncedLinear` / `syncedVertical` layout options; uses zero-heap `withUnsafeTemporaryAllocation` for `get_current_schema`; detaches `notificationObservers` in `deinit`.
-  - Supports clearing reserved comment highlights on empty property values; guards `if panel.isVisible && !panel.isShowingStatusMessage { panel.hide() }` so modifier release never dismisses active status toasts.
+  - Stages incoming reserved comment updates in `pendingReservedComments` applied cleanly inside `rimeUpdate()` (supporting empty-value clearing without leaking stale highlights across consecutive keystrokes); guards `if panel.isVisible && !panel.isShowingStatusMessage { panel.hide() }` so modifier release never dismisses active status toasts.
 - **`sources/MacOSKeyCodes.swift`**:
   - Fixes symmetric CapsLock + Shift case mapping (`keychar.isUppercase && (shift == caps)` -> lowercase).
   - Replaces `modifierKeycodes`/`inferModifierKeycode` with `modifierKeycode(for:eventKeyCode:)`.
@@ -69,7 +69,7 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
   - Eliminates heap allocation/memset in `DataSizeable.rimeStructInit()` by using stack `Self()` and fixes `data_size` calculation (`MemoryLayout<Self>.size - MemoryLayout<Int32>.size`).
   - Frees prior C string before overwriting in `setCString(_:to:)`.
 - **`sources/ReservedProperty.swift`**:
-  - Escapes `#` to `%23` before `URLComponents` query parsing so hex color payloads are not truncated as URL fragments.
+  - Parses query-string payloads via `URLComponents()` + `comps.query = raw`, preserving `#`, spaces, and UTF-8 without fragment truncation or `%2523` double-encoding.
 - **`sources/InputSource.swift`**:
   - Replaces stale `lazy var inputSources` with fresh `fetchInputSources()`; replaces `unsafeBitCast` with safe `Unmanaged<CFString>` / `Unmanaged<CFBoolean>`.
   - Unconditionally calls `TISRegisterInputSource(SquirrelApp.appDir as CFURL)` with status reporting and improves `select` diagnostics.
@@ -84,7 +84,7 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
   - Migrated from `draw(_:)` to **`wantsUpdateLayer = true` + `updateLayer()`** with persistent `CAShapeLayer` sublayers (**zero backing bitmap** allocation) and explicit Retina `contentsScale` synchronization (`updateLayerContentsScale()`).
   - O(1) `contentRect` via TextKit 2 `usageBoundsForTextContainer`.
   - Wraps `.cgColor` resolution in `drawingAppearance.performAsCurrentDrawingAppearance` (fixing Light/Dark dynamic `native` color resolution) and refreshes `native` accent changes in `viewDidChangeEffectiveAppearance()`.
-  - Sets `outerInset = 0` when `hilitedCornerRadius == 0` so selected highlights extend flush to outer edges (clipped by `panelLayerMask`), renders `borderLayer` on top, and handles `NSNotFound` safely in `click(at:)`.
+  - Sets `outerInset = 0` when `hilitedCornerRadius == 0` for both candidates and `highlightedPreedit` so selected highlights extend flush to outer edges (clipped by `panelLayerMask`), clamps/orients insets (`>= 0` + vertical axis swap) in `carveInset(rect:theme:)`, renders `borderLayer` on top, and handles `NSNotFound` safely in `click(at:)`.
 - **`sources/SquirrelPanel.swift`**:
   - Changes `inputController` to `weak` (breaks retain cycle); exposes `hasPendingStatusMessage` and `isShowingStatusMessage`.
   - Deduplicates `invalidateShadow()` via `ShadowSignature`, clamps `selRange`, tracks `pressedIndex`, rounds/ceils `panelRect` to integral coordinates, and guards `orderOut`.
@@ -119,21 +119,23 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
 ## 5. Bundle & Rime Configuration Layout
 
 ### Thin `arm64` App Bundle (`scripts/build-deploy-local.sh`)
-- Compiled with `swiftc -O -whole-module-optimization -swift-version 5 -enable-bare-slash-regex -target arm64-apple-macosx15.0`.
+- Compiled with `swiftc -O -whole-module-optimization -swift-version 5 -enable-bare-slash-regex -target arm64-apple-macosx15.0` and `LSMinimumSystemVersion=15.0`.
 - Contains thin `arm64` copies of `Squirrel`, `librime.1.dylib`, `rime_deployer`, `rime_dict_manager`, and **`Contents/Frameworks/rime-plugins/librime-octagram.dylib` ONLY** (excludes unused `librime-lua.dylib` and `librime-predict.dylib` for zero Lua startup cost/noise; repo `lib/` & `bin/` remain untouched universal binaries).
-- Strips `Sparkle.framework/{Headers,PrivateHeaders,Modules}`, sets `SUEnableAutomaticChecks=false`, and **deletes `SUFeedURL`** in the built bundle's `Info.plist` (while keeping repo `resources/Info.plist` minimal) so update checks cannot overwrite this custom build.
+- Strips `Sparkle.framework/{Headers,PrivateHeaders,Modules}`, signs via `Sparkle.framework/Versions/Current`, sets `SUEnableAutomaticChecks=false`, and **deletes `SUFeedURL`** in the built bundle's `Info.plist` (while keeping repo `resources/Info.plist` minimal) so update checks cannot overwrite this custom build.
+- Hardened deploy flow: safe `TMPDIR` fallback (`getconf DARWIN_USER_TEMP_DIR` / `/tmp`), global `STAGE_DIR` `EXIT` cleanup trap, `SIGKILL` escalation if a running `Squirrel` survives `--quit`/`SIGTERM`, and automatic Google Drive `custom_dicts_backup/` sync after `rime_deployer --build`.
 
 ### Pure C++ Rime Stack (`~/Library/Rime/`)
-- **Schema**: `rime_ice` (pure C++, zero Lua, zero Emoji, `page_size: 5`).
+- **Schema**: `rime_ice` (pure C++, zero Lua, zero Emoji, `page_size: 5`, `melt_eng/enable_completion: true` for English prefix completion).
 - **Language Model (`librime-octagram`)**: `wanxiang-lts-zh-hans.gram` (`373 MB`, mmap read-only, ~`5 MB` private `phys_footprint`) enabled in `rime_ice.schema.yaml` (`collocation_max_length: 8`, `collocation_min_length: 2`, `collocation_penalty: -16`, `non_collocation_penalty: -6`, `weak_collocation_penalty: -100`, `rear_penalty: -20`; `translator`: `contextual_suggestions: true`, `max_homophones: 7`, `max_homographs: 7`).
+  - *Live verification note*: `rime.squirrel.INFO` logs `loaded plugin: octagram`, while `librime-octagram.dylib`'s separate uninitialized glog writes `use grammar:` / `gram_db.cc` lines to stderr (`/dev/null` under `launchd`). Verify live `.gram` mmap on a running `Squirrel` process (after typing) with `lsof -p <pid> | grep -E 'wanxiang-lts-zh-hans\.gram|librime-octagram'` and `vmmap -summary <pid>`.
 - **Dictionaries** (`rime_ice.table.bin` = `17 MB`, `melt_eng.prism.bin` = `1.1 MB`):
   - Base `rime_ice` simplified dictionaries
   - `cn_dicts/domain_tech_vp.dict.yaml`: **761** curated Chinese terms across AI, Virtual Production, Unreal Engine, and IT
-  - `melt_eng` + `en_dicts/en_domain.dict.yaml`: **721** English technical terms across AI/VP/UE/IT
+  - `melt_eng` (`enable_completion: true`) + `en_dicts/en_domain.dict.yaml`: **704** English technical terms across AI/VP/UE/IT (zero digit codes, zero unreachable `<=3`-char uppercase codes, 704/704 reachable in `melt_eng`, zero Chinese word hijacks)
   - `en_dicts/cn_en.txt`: mixed CN-EN terms (**+87** domain additions, 1,088 total; letter-only codes)
-  - `custom_phrase.txt`: strictly clash-free acronyms/tokens (**+120** domain additions, 140 total: `cpu`, `gpu`, `rag`, `vllm`, `lora`, `rlhf`, `led`, `usd`, `exr`, `lut`, `icvfx`, `ocio`, `aces`, `ue`, `hlod`, `vsm`, `mrq`, `pcg`, `vcam`, `ndisplay`, `livelink`, `grpc`, `docker`, etc.)
+  - `custom_phrase.txt`: strictly clash-free acronyms/tokens (**+109** domain additions + 19 base = **128** total: `cpu`, `gpu`, `rag`, `vllm`, `lora`, `rlhf`, `led`, `usd`, `exr`, `lut`, `icvfx`, `ocio`, `aces`, `ue`, `hlod`, `vsm`, `mrq`, `pcg`, `vcam`, `ndisplay`, `livelink`, `grpc`, `docker`, etc.)
 - **Input Switching**: `good_old_caps_lock: true`, `Shift_L`/`Shift_R: noop` (pairs with macOS native Caps Lock `ABC <-> Squirrel`), **zero `ascii_mode: true` in `app_options`** (only 8 client compatibility entries for Terminal, iTerm2, Alacritty, MacVim, Emacs, Chrome, Edge, Telegram).
-- **Cloud Sync**: `installation.yaml` preserves `installation_id: "9332b661-fa88-4cc6-b68a-0727e379fb7c"` and sets `sync_dir: "/Users/lan/Library/CloudStorage/GoogleDrive-lanbipu@gmail.com/我的云端硬盘/RimeSync"` (syncs 10 user config/userdb files; excludes `.gram`).
+- **Cloud Sync**: `installation.yaml` preserves `installation_id: "9332b661-fa88-4cc6-b68a-0727e379fb7c"` and sets `sync_dir: "/Users/lan/Library/CloudStorage/GoogleDrive-lanbipu@gmail.com/我的云端硬盘/RimeSync"` (`Squirrel --sync` syncs 10 top-level user config/userdb files, excluding `.gram`; `scripts/build-deploy-local.sh` automatically mirrors `cn_dicts/domain_tech_vp.dict.yaml`, `en_dicts/en_domain.dict.yaml`, and `en_dicts/cn_en.txt` to `$sync_dir/custom_dicts_backup/` whenever `sync_dir` is writable).
 
 ---
 
@@ -151,33 +153,33 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
 5. **Squirrel YAML color byte order is BGR (`0xBBGGRR` / `0xAABBGGRR`)**:
    - Example: RGB `#0069DC` is written `0xDC6900` in `squirrel.custom.yaml`.
 6. **Never hijack common Chinese pinyin or initials in `custom_phrase.txt` or `cn_en.txt`**:
-   - Never bind codes like `ai` (爱), `lu` (路), `de` (的), `he` (和), `ma` (吗), `hdr` (很多人), `sql` (失去了), `ssh` (事实), `sdk` (速度快), `dcc` (多层次), `cg` (成功), `mrg` (没人敢), `mini` (迷你), `cuda` (粗大).
-   - `speller/alphabet` contains letters only (`a-zA-Z`) — never put digits in `en_dicts/cn_en.txt` codes.
+   - Never bind codes like `ai` (爱), `lu` (路), `de` (的), `he` (和), `ma` (吗), `hdr` (很多人), `sql` (失去了), `ssh` (事实), `sdk` (速度快), `dcc` (多层次), `cg` (成功), `mrg` (没人敢), `mini` (迷你), `cuda` (粗大), or high-frequency 简拼 like `bug` (不过), `cli` (处理), `jit` (集团), `ndi` (年底), `dit` (地图), `pip` (批评), `nat` (那天), `sdi` (上帝), `dpo` (打破), `ppo` (婆婆), `sla` (沙拉).
+   - `speller/alphabet` contains letters only (`a-zA-Z`) — never put digits in `en_dicts/en_domain.dict.yaml` or `en_dicts/cn_en.txt` codes.
 7. **Clean `${TMPDIR}squirrel_launch.json` after rapid dev restarts**:
-   - `SquirrelApplicationDelegate.problematicLaunchDetected()` writes `${TMPDIR}squirrel_launch.json` to catch crash loops; both `build-deploy-local.sh` and `test-local.sh` clean it up so dev loops never false-trigger.
+   - `SquirrelApplicationDelegate.problematicLaunchDetected()` writes `squirrel_launch.json` into the user temp dir to catch crash loops; both `build-deploy-local.sh` and `test-local.sh` clean it up using a safe `resolve_tmpdir` fallback (`$TMPDIR` -> `getconf DARWIN_USER_TEMP_DIR` -> `/tmp`) so dev loops never false-trigger even with `TMPDIR` unset.
 8. **Keep tests isolated from user's live `rime_ice.userdb`**:
-   - `scripts/test-local.sh` runs its C/Swift harnesses against temporary `user_data_dir` directories with read-only symlinks so real user frequency history is never polluted.
+   - `scripts/test-local.sh` runs its C/Swift harnesses against temporary `user_data_dir` directories with read-only symlinks and fresh Rime sessions per section so real user frequency history is never polluted and prior commits never bias octagram benchmarks.
 
 ---
 
 ## 7. Measured Verification Baseline
 
-Measured on macOS 15.8.3 (`arm64`) against deployed `~/Library/Input Methods/Squirrel.app` with `librime-octagram.dylib` + `wanxiang-lts-zh-hans.gram` via `./scripts/test-local.sh`:
+Measured on macOS 15.8.3 (`arm64`) against deployed `~/Library/Input Methods/Squirrel.app` with `librime-octagram.dylib` + `wanxiang-lts-zh-hans.gram` + `melt_eng/enable_completion: true` via `./scripts/test-local.sh` (**26 / 26** checks passed, `0` failed):
 
 | Metric / Suite | Measured Result |
 | --- | --- |
 | Deployed `Squirrel.app` size | **21 MB** (`Frameworks/` `6.6 MB`, `rime-plugins/librime-octagram.dylib` `300 KB`, `MacOS/` `872 KB`) |
-| `codesign --verify --deep --strict` | Valid on disk, single LaunchServices registration, `SUFeedURL` absent, `SUEnableAutomaticChecks=false` |
+| Bundle & Signature Checks | `codesign --verify --deep --strict` valid, single LaunchServices registration, `LSMinimumSystemVersion=15.0`, `TISIconIsTemplate=true`, `SUFeedURL` absent, `SUEnableAutomaticChecks=false`, 6/6 `.lproj/*.strings` valid |
 | Live Icon Split (`TextInputMenuUI` + `KeyboardLayouts`) | Menu bar **`ㄓ`** (`IoU=0.881`, `812 px`), Cursor pill **`拼`** (`IoU=1.000`, `248 px` vs SCIM `260 px`) |
-| Swift Core + UI Unit Tests | **67 / 67 PASS** (`0` failures) |
-| Rime Typing + Domain + No-Hijack + Octagram | **144 / 144 PASS** (32 base + 103 domain/no-hijack + 9 octagram long sentences) |
-| `initialize()` Latency | Cold **3.90 ms** · Warm avg **0.23 ms** (`0.20..0.31 ms`) |
-| Memory Footprint | Private `phys_footprint`: **5.06 MB** (Max RSS incl. mmap'd `373 MB` `.gram`: `269.56 MB`) |
-| `normal_zh` (1,845 keys) | avg **52.1 µs** · p50 **41.3 µs** · p95 **115.4 µs** · max **375.5 µs** |
-| `short_initials` (620 keys) | avg **71.0 µs** · p50 **66.5 µs** · p95 **130.2 µs** · max **165.2 µs** |
-| `pure_en` (920 keys) | avg **142.5 µs** · p50 **71.6 µs** · p95 **466.7 µs** · max **1.12 ms** |
-| `mixed_zh_en` (700 keys) | avg **104.2 µs** · p50 **53.9 µs** · p95 **413.9 µs** · max **477.9 µs** |
-| `domain_terms` (1,044 keys) | avg **105.8 µs** · p50 **55.2 µs** · p95 **390.2 µs** · max **757.4 µs** |
-| `long_sentences` (964 keys) | avg **504.2 µs** · p50 **262.0 µs** · p95 **1.81 ms** · max **3.15 ms** |
-| `worst_case_long` (543 keys) | avg **921.1 µs** · p50 **304.0 µs** · p95 **3.27 ms** · max **4.18 ms** (<½ of a 120Hz frame) |
-| Google Drive Sync (`Squirrel --sync`) | Verified live write to `RimeSync/9332b661-fa88-4cc6-b68a-0727e379fb7c/` (10 files, `.gram` excluded) |
+| Swift Core + UI Unit Tests | **79 / 79 PASS** (`0` failures) |
+| Rime Typing + Domain + Completion + No-Hijack + Octagram | **166 / 166 PASS** (32 base + 125 domain/completion/no-hijack + 9 octagram long sentences) |
+| `initialize()` Latency | Cold **2.71 ms** · Warm avg **0.17 ms** (`0.16..0.18 ms`) |
+| Memory Footprint | Private `phys_footprint`: **4.77 MB** (Max RSS incl. mmap'd `373 MB` `.gram`: `255.73 MB`) |
+| `normal_zh` (1,845 keys) | avg **25.0 µs** · p50 **14.9 µs** · p95 **75.1 µs** · max **329.1 µs** |
+| `short_initials` (620 keys) | avg **35.1 µs** · p50 **26.5 µs** · p95 **66.0 µs** · max **89.6 µs** |
+| `pure_en` (920 keys) | avg **125.0 µs** · p50 **45.4 µs** · p95 **446.2 µs** · max **1.15 ms** |
+| `mixed_zh_en` (700 keys) | avg **81.7 µs** · p50 **31.4 µs** · p95 **380.7 µs** · max **452.7 µs** |
+| `domain_terms` (1,044 keys) | avg **83.6 µs** · p50 **30.7 µs** · p95 **387.6 µs** · max **782.1 µs** |
+| `long_sentences` (964 keys) | avg **496.8 µs** · p50 **246.5 µs** · p95 **1.84 ms** · max **3.16 ms** |
+| `worst_case_long` (543 keys) | avg **916.1 µs** · p50 **285.0 µs** · p95 **3.30 ms** · max **4.22 ms** (<½ of a 120Hz frame) |
+| Google Drive Sync (`Squirrel --sync` + `custom_dicts_backup/`) | Verified live write to `RimeSync/9332b661-fa88-4cc6-b68a-0727e379fb7c/` (10 files, `.gram` excluded) + 3/3 `custom_dicts_backup/` byte parity |

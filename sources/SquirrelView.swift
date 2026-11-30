@@ -259,11 +259,12 @@ final class SquirrelView: NSView {
       innerBox.origin.x += theme.edgeInset.width + 1
       innerBox.origin.y += theme.edgeInset.height + 1
       innerBox.size.height = max(0, preeditTextRect.height - 2)
+      let outerInset = theme.hilitedCornerRadius > 0 ? max(0, theme.hilitedCornerRadius + theme.borderLineWidth) : 0
       var outerBox = preeditRect
-      outerBox.size.height -= max(0, theme.hilitedCornerRadius + theme.borderLineWidth)
-      outerBox.size.width -= max(0, theme.hilitedCornerRadius + theme.borderLineWidth)
-      outerBox.origin.x += max(0, theme.hilitedCornerRadius + theme.borderLineWidth) / 2
-      outerBox.origin.y += max(0, theme.hilitedCornerRadius + theme.borderLineWidth) / 2
+      outerBox.size.height -= outerInset
+      outerBox.size.width -= outerInset
+      outerBox.origin.x += outerInset / 2
+      outerBox.origin.y += outerInset / 2
 
       let (leadingRect, bodyRect, trailingRect) = multilineRects(forRange: highlightedPreeditTextRange, extraSurounding: 0, bounds: outerBox, theme: theme)
       var (highlightedPoints, highlightedPoints2, rightCorners, rightCorners2) = linearMultilineFor(body: bodyRect, leading: leadingRect, trailing: trailingRect)
@@ -908,8 +909,10 @@ private extension SquirrelView {
 
   func carveInset(rect: NSRect, theme: SquirrelTheme) -> NSRect {
     var newRect = rect
-    let horizontalInset = theme.hilitedCornerRadius + theme.borderWidth
-    let verticalInset = theme.hilitedCornerRadius + theme.borderHeight
+    let horizontalBorder = theme.vertical ? theme.borderHeight : theme.borderWidth
+    let verticalBorder = theme.vertical ? theme.borderWidth : theme.borderHeight
+    let horizontalInset = max(0, theme.hilitedCornerRadius + horizontalBorder)
+    let verticalInset = max(0, theme.hilitedCornerRadius + verticalBorder)
     newRect.size.height -= verticalInset * 2
     newRect.size.width -= horizontalInset * 2
     newRect.origin.x += horizontalInset

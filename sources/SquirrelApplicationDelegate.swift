@@ -325,7 +325,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     print("Squirrel is quitting.")
-    rimeAPI.cleanup_all_sessions()
+    if isRimeRunning {
+      rimeAPI.cleanup_all_sessions()
+    }
     return .terminateNow
   }
 

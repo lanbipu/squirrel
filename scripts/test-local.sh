@@ -15,10 +15,21 @@ RIME_USER_DIR="$HOME/Library/Rime"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 PLIST_BUDDY="/usr/libexec/PlistBuddy"
 
-TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/squirrel-test.XXXXXX")"
+resolve_tmpdir() {
+  local base="${TMPDIR:-}"
+  if [[ -z "$base" ]]; then
+    base="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+  fi
+  base="${base:-/tmp}"
+  base="${base%/}"
+  printf '%s' "${base:-/tmp}"
+}
+
+TMP_BASE="$(resolve_tmpdir)"
+TMP_WORK="$(mktemp -d "$TMP_BASE/squirrel-test.XXXXXX")"
 cleanup() {
   rm -rf "$TMP_WORK"
-  rm -f "${TMPDIR%/}/squirrel_launch.json"
+  rm -f "$TMP_BASE/squirrel_launch.json"
 }
 trap cleanup EXIT
 
@@ -90,6 +101,8 @@ run_bundle_checks() {
   assert_eq "librime-octagram.dylib" "$plugins" "rime-plugins contains ONLY librime-octagram.dylib"
 
   local plist="$INSTALL_APP/Contents/Info.plist"
+  assert_eq "15.0" "$("$PLIST_BUDDY" -c "Print :LSMinimumSystemVersion" "$plist" 2>/dev/null || echo MISSING)" \
+    "Info.plist LSMinimumSystemVersion=15.0"
   assert_eq "false" "$("$PLIST_BUDDY" -c "Print :SUEnableAutomaticChecks" "$plist" 2>/dev/null || echo MISSING)" \
     "Info.plist SUEnableAutomaticChecks=false"
   if "$PLIST_BUDDY" -c "Print :SUFeedURL" "$plist" >/dev/null 2>&1; then
@@ -97,9 +110,27 @@ run_bundle_checks() {
   else
     pass "Info.plist SUFeedURL absent (Sparkle cannot overwrite local build)"
   fi
+  assert_eq "true" "$("$PLIST_BUDDY" -c "Print :TISIconIsTemplate" "$plist" 2>/dev/null || echo MISSING)" \
+    "Info.plist TISIconIsTemplate=true"
   assert_eq "squirrel_hans.tiff" \
     "$("$PLIST_BUDDY" -c "Print :ComponentInputModeDict:tsInputModeListKey:im.rime.inputmethod.Squirrel.Hans:tsInputModeMenuIconFileKey" "$plist" 2>/dev/null || echo MISSING)" \
     "Squirrel.Hans menu icon uses squirrel_hans.tiff"
+
+  local lproj strings_file strings_ok=true strings_count=0
+  for lproj in en.lproj zh-Hans.lproj zh-Hant.lproj; do
+    for strings_file in InfoPlist.strings Localizable.strings; do
+      local path="$INSTALL_APP/Contents/Resources/$lproj/$strings_file"
+      if [[ -s "$path" ]] && plutil -lint "$path" >/dev/null 2>&1; then
+        strings_count=$((strings_count + 1))
+      else
+        fail "Missing or invalid localization file: Resources/$lproj/$strings_file"
+        strings_ok=false
+      fi
+    done
+  done
+  if [[ "$strings_ok" == true ]]; then
+    pass "All $strings_count .lproj/*.strings localizations exist and pass plutil -lint"
+  fi
 
   # Single LaunchServices registration check
   local ls_paths
@@ -334,6 +365,7 @@ style:
   border_height: -4
   border_width: 1
   border_line_width: 0.5
+  linear_separator: "   "
   font_face: "PingFang SC-Regular"
   back_color: 0xF8F6F6
   border_color: 0x26000000
@@ -436,13 +468,19 @@ func runAllTests() {
     expect(mod.data_size == Int32(MemoryLayout<RimeModule>.size - MemoryLayout<Int32>.size), "DataSizeable: RimeModule.data_size")
   }
 
-  // --- 3. ReservedProperty # escaping & parsing ---
+  // --- 3. ReservedProperty query-string parsing (#, spaces, UTF-8) ---
   do {
     let parsed = try? ReservedPropertyValue.parse("value=0,2&color=#0069DC&tag=a#b")
     expect(parsed?.fields["color"] == "#0069DC", "ReservedProperty: '#' preserved in query value")
     expect(parsed?.fields["tag"] == "a#b", "ReservedProperty: second '#' preserved")
     let idxs = try? parsed?.indices()
     expect(idxs == Set([0, 2]), "ReservedProperty: indices parsed from query string")
+
+    let spaceHash = try? ReservedPropertyValue.parse("value=0, 2&color=#0069DC&note=中文 提示")
+    expect(spaceHash?.fields["value"] == "0, 2", "ReservedProperty: space preserved in query value")
+    expect(spaceHash?.fields["color"] == "#0069DC", "ReservedProperty: '#' preserved alongside spaces without double-encoding")
+    expect(spaceHash?.fields["note"] == "中文 提示", "ReservedProperty: UTF-8 and spaces preserved")
+    expect((try? spaceHash?.indices()) == Set([0, 2]), "ReservedProperty: indices parsed from space-containing query string")
 
     let bare = try? ReservedPropertyValue.parse("1, 4")
     expect((try? bare?.indices()) == Set([1, 4]), "ReservedProperty: bare comma list parsed")
@@ -524,33 +562,40 @@ func runAllTests() {
       let sid = (Mirror(reflecting: ctrl).children.first { $0.label == "session" }?.value as? RimeSessionId) ?? 0
       expect(sid != 0 && rimeAPI.find_session(sid), "SquirrelInputController: active Rime session created")
 
-      // ReservedProperty set & empty clearing
-      try? ctrl.handleReservedProperty(key: "_comment_highlight", value: "0,2", for: sid)
-      expect(ctrl.specialCommentIndices[.commentHighlight] == Set([0, 2]),
-             "ReservedProperty: controller stores _comment_highlight indices")
-      try? ctrl.handleReservedProperty(key: "_comment_highlight", value: "", for: sid)
-      expect(ctrl.specialCommentIndices[.commentHighlight] == nil,
-             "ReservedProperty: empty value clears _comment_highlight indices")
-
-      // safeIndex / moveCaret UTF-8 boundary check (exercise moveCaret on live session)
+      // ReservedProperty staging, _refresh_ui, consecutive keystroke isolation & empty clearing
       _ = rimeAPI.simulate_key_sequence(sid, "ni")
+      try? ctrl.handleReservedProperty(key: "_comment_highlight", value: "0,2", for: sid)
+      try? ctrl.handleReservedProperty(key: "_refresh_ui", value: "1", for: sid)
+      expect(ctrl.specialCommentIndices[.commentHighlight] == Set([0, 2]),
+             "ReservedProperty: _refresh_ui applies staged _comment_highlight indices")
+
+      // Consecutive keystroke setting only _comment_warning must NOT leak stale _comment_highlight
+      try? ctrl.handleReservedProperty(key: "_comment_warning", value: "1", for: sid)
       let movedBack = ctrl.moveCaret(forward: true)
+      expect(ctrl.specialCommentIndices[.commentWarning] == Set([1]) &&
+             ctrl.specialCommentIndices[.commentHighlight] == nil,
+             "ReservedProperty: consecutive keystroke replaces stale reserved comments without leak")
+
+      try? ctrl.handleReservedProperty(key: "_comment_warning", value: "", for: sid)
+      try? ctrl.handleReservedProperty(key: "_refresh_ui", value: "1", for: sid)
+      expect(ctrl.specialCommentIndices[.commentWarning] == nil,
+             "ReservedProperty: empty value clears _comment_warning indices")
+
+      // safeIndex / moveCaret UTF-8 boundary check (exercise moveCaret + real SquirrelInputController.safeIndex)
       let movedFwd = ctrl.moveCaret(forward: false)
       expect(movedBack && movedFwd, "SquirrelInputController: moveCaret/safeIndex handles caret movement cleanly")
 
-      // Verify UTF-8 mid-codepoint clamping invariant directly on multi-byte Chinese string
       let utf8Str = "中a文"
-      func clampSafeIndex(_ s: String, utf8Offset: Int) -> String.Index {
-        let clamped = max(0, utf8Offset)
-        var idx = s.utf8.index(s.utf8.startIndex, offsetBy: clamped, limitedBy: s.utf8.endIndex) ?? s.utf8.endIndex
-        while idx > s.startIndex && String.Index(idx, within: s) == nil {
-          idx = s.utf8.index(before: idx)
-        }
-        return String.Index(idx, within: s) ?? s.startIndex
-      }
-      expect(clampSafeIndex(utf8Str, utf8Offset: 1) == utf8Str.startIndex, "safeIndex: mid-UTF8 byte 1 clamps to char boundary 0")
-      expect(clampSafeIndex(utf8Str, utf8Offset: 2) == utf8Str.startIndex, "safeIndex: mid-UTF8 byte 2 clamps to char boundary 0")
-      expect(clampSafeIndex(utf8Str, utf8Offset: 99) == utf8Str.endIndex, "safeIndex: out-of-bounds offset clamps to endIndex")
+      expect(SquirrelInputController.safeIndex(in: utf8Str, utf8Offset: 1) == utf8Str.startIndex,
+             "safeIndex: mid-UTF8 byte 1 clamps to char boundary 0")
+      expect(SquirrelInputController.safeIndex(in: utf8Str, utf8Offset: 2) == utf8Str.startIndex,
+             "safeIndex: mid-UTF8 byte 2 clamps to char boundary 0")
+      expect(SquirrelInputController.safeIndex(in: utf8Str, utf8Offset: 3) == utf8Str.index(after: utf8Str.startIndex),
+             "safeIndex: exact UTF-8 byte 3 lands on 'a'")
+      expect(SquirrelInputController.safeIndex(in: utf8Str, utf8Offset: -5) == utf8Str.startIndex,
+             "safeIndex: negative offset clamps to startIndex")
+      expect(SquirrelInputController.safeIndex(in: utf8Str, utf8Offset: 99) == utf8Str.endIndex,
+             "safeIndex: out-of-bounds offset clamps to endIndex")
 
       // inlineCandidate check via theme & panel
       let cfg = SquirrelConfig()
@@ -607,6 +652,10 @@ func runAllTests() {
     _ = flushCfg.openBaseConfig()
     flushTheme.load(config: flushCfg, dark: false)
     flushCfg.close()
+    expect(abs(flushTheme.borderLineWidth - 0.5) < 0.001,
+           "SquirrelTheme: style/border_line_width overrides negative border_height (\(flushTheme.borderLineWidth))")
+    expect(flushTheme.lineSeparator.string == "   " && flushTheme.linearSeparatorWidth > 0,
+           "SquirrelTheme: style/linear_separator loads custom 3-space separator (width=\(String(format: "%.1f", flushTheme.linearSeparatorWidth)))")
     // Default theme has native=true and hilitedCornerRadius=0; test flush geometry & dynamic native resolution!
     view.lightTheme = flushTheme
     view.darkTheme = flushTheme
@@ -638,12 +687,27 @@ func runAllTests() {
 
     expect(view.layer?.contents == nil, "SquirrelView: zero backing bitmap (layer.contents == nil)")
     let expectedScale = win.backingScaleFactor
-    let panelLayer = view.layer?.sublayers?.first as? CAShapeLayer
+    let viewMirror = Mirror(reflecting: view)
+    func reflectLayer(_ name: String) -> CAShapeLayer? {
+      viewMirror.children.first { $0.label == name }?.value as? CAShapeLayer
+    }
+    let panelLayer = reflectLayer("panelLayer")
+    let highlightedLayer = reflectLayer("highlightedLayer")
+    let borderLayer = reflectLayer("borderLayer")
     expect(panelLayer != nil && panelLayer?.contentsScale == expectedScale,
            "SquirrelView: CAShapeLayer contentsScale matches window scale (\(expectedScale)x)")
 
+    // borderLayer visibility, stroke width, and z-order strictly above highlightedLayer
+    let panelSublayers = panelLayer?.sublayers ?? []
+    let hiSubIdx = highlightedLayer.flatMap { hl in panelSublayers.firstIndex { $0 === hl } }
+    let borderSubIdx = borderLayer.flatMap { bl in panelSublayers.firstIndex { $0 === bl } }
+    expect(borderLayer != nil && !(borderLayer?.isHidden ?? true) && borderLayer?.path != nil &&
+           abs((borderLayer?.lineWidth ?? 0) - flushTheme.borderLineWidth * 2) < 0.01,
+           "SquirrelView: borderLayer renders 2x borderLineWidth (\(borderLayer?.lineWidth ?? 0)) when style/border_line_width > 0")
+    expect(hiSubIdx != nil && borderSubIdx != nil && borderSubIdx! > hiSubIdx!,
+           "SquirrelView: borderLayer renders above highlightedLayer (z \(borderSubIdx ?? -1) > \(hiSubIdx ?? -1))")
+
     // outerInset == 0 check: highlightedLayer path fills full vertical height (0..bounds.height)
-    let highlightedLayer = panelLayer?.sublayers?[3] as? CAShapeLayer
     if let hBox = highlightedLayer?.path?.boundingBoxOfPath {
       expect(abs(hBox.minY - 0.0) < 0.5 && abs(hBox.maxY - view.bounds.height) < 0.5,
              "SquirrelView: outerInset == 0 fills full flush height (\(hBox.minY)..\(hBox.maxY) vs 0..\(view.bounds.height))")
@@ -670,6 +734,32 @@ func runAllTests() {
     expect(hitIdx == 0, "SquirrelView: click(at:) hits candidate 0")
     let (missIdx, _, _) = view.click(at: NSPoint(x: -50, y: -50))
     expect(missIdx == nil, "SquirrelView: click(at:) outside bounds returns nil")
+
+    // highlightedPreedit outerInset == 0 when hilitedCornerRadius == 0
+    flushTheme.highlightedPreeditColor = NSColor.selectedContentBackgroundColor
+    let preeditAndCands = NSMutableAttributedString(string: "zhong\n1  中   2  重", attributes: flushTheme.attrs)
+    view.textView.textStorage?.setAttributedString(preeditAndCands)
+    view.textLayoutManager.ensureLayout(for: view.textLayoutManager.documentRange)
+    view.drawView(
+      candidateRanges: [NSRange(location: 6, length: 4), NSRange(location: 13, length: 4)],
+      hilightedIndex: 0,
+      preeditRange: NSRange(location: 0, length: 5),
+      highlightedPreeditRange: NSRange(location: 0, length: 5),
+      canPageUp: false,
+      canPageDown: false
+    )
+    let pRect = view.contentRect
+    let pW = ceil(pRect.width + flushTheme.edgeInset.width * 2)
+    let pH = ceil(pRect.height + flushTheme.edgeInset.height * 2)
+    view.frame = NSRect(x: 0, y: 0, width: pW, height: pH)
+    view.updateLayer()
+    let highlightedPreeditLayer = reflectLayer("highlightedPreeditLayer")
+    if let hpBox = highlightedPreeditLayer?.path?.boundingBoxOfPath {
+      expect(abs(hpBox.minY - 0.0) < 0.5 && abs(hpBox.minX - 0.0) < 0.5,
+             "SquirrelView: highlightedPreedit outerInset == 0 flushes to origin (\(hpBox.minX),\(hpBox.minY))")
+    } else {
+      expect(false, "SquirrelView: highlightedPreeditLayer path missing")
+    }
   }
 
   print("SWIFT_UNIT_SUMMARY passed=\(passed) failed=\(failed)")
@@ -1020,7 +1110,7 @@ int main(int argc, char **argv) {
   }
   api->select_schema(sid, "rime_ice");
 
-  // --- A. Base 31 Regression Assertions ---
+  // --- A. Base Regression Assertions ---
   int base_start = g_pass + g_fail;
   int base_fail0 = g_fail;
   check_top1(sid, "bzhan", "B站", "base");
@@ -1082,12 +1172,16 @@ int main(int argc, char **argv) {
     if (page_before == 0 && page_after_eq == 1 && page_after_minus == 0) g_pass++;
     else { g_fail++; fprintf(stderr, "  [FAIL] base/paging: %d -> %d -> %d\n", page_before, page_after_eq, page_after_minus); }
 
-    // On page 0, '-' passes through / commits '-'
+    // On page 0 while composing "shi", '-' must NOT page up; it commits top-1 candidate + '-'
     reset_session(sid);
-    char dash_out[64];
-    type_ascii_string(sid, "-", 0, dash_out, sizeof(dash_out));
-    if (strcmp(dash_out, "-") == 0) g_pass++;
-    else { g_fail++; fprintf(stderr, "  [FAIL] base/page1-minus: got '%s'\n", dash_out); }
+    char dash_out[64] = {0};
+    type_ascii_string(sid, "shi", 0, dash_out, sizeof(dash_out));
+    int page_on_zero = -1;
+    if (api->get_context(sid, &ctx)) { page_on_zero = ctx.menu.page_no; api->free_context(&ctx); }
+    char after_dash[64] = {0};
+    type_ascii_string(sid, "-", 0, after_dash, sizeof(after_dash));
+    if (page_on_zero == 0 && strcmp(after_dash, "是-") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/page1-minus: page=%d got='%s'\n", page_on_zero, after_dash); }
   }
 
   // CapsLock DNA & CapsLock+Shift a (good_old_caps_lock: true)
@@ -1116,6 +1210,10 @@ int main(int argc, char **argv) {
          (g_pass + g_fail - base_start) - (g_fail - base_fail0), (g_pass + g_fail - base_start));
 
   // --- B. AI / Virtual Production / Unreal Engine / IT Domain Assertions ---
+  // Start a fresh session so prior commit_history from Base commit tests cannot bias octagram contextual_suggestions.
+  api->destroy_session(sid);
+  sid = api->create_session();
+  api->select_schema(sid, "rime_ice");
   int dom_start = g_pass + g_fail;
   int dom_fail0 = g_fail;
   // Chinese technical domain phrases (cn_dicts/domain_tech_vp.dict.yaml)
@@ -1172,6 +1270,19 @@ int main(int argc, char **argv) {
   check_top1(sid, "opentelemetry", "OpenTelemetry", "domain/en-IT");
   check_in_topN(sid, "transformer", "Transformer", 5, "domain/en-AI-top5");
   check_in_topN(sid, "nanite", "Nanite", 5, "domain/en-UE-top5");
+
+  // English prefix completion (melt_eng/enable_completion: true)
+  check_top1(sid, "gith", "GitHub", "domain/en-completion");
+  check_top1(sid, "kuber", "Kubernetes", "domain/en-completion");
+  check_top1(sid, "metah", "MetaHuman", "domain/en-completion");
+  check_top1(sid, "antigr", "Antigravity", "domain/en-completion");
+  check_top1(sid, "davinc", "DaVinci", "domain/en-completion");
+  check_top1(sid, "deepse", "DeepSeek", "domain/en-completion");
+  check_top1(sid, "opentele", "OpenTelemetry", "domain/en-completion");
+  check_in_topN(sid, "transfo", "Transformer", 5, "domain/en-completion-top5");
+  check_top1(sid, "langch", "浪潮", "no-hijack/en-completion");
+  check_in_topN(sid, "langch", "LangChain", 5, "domain/en-completion-top5");
+  check_in_topN(sid, "sequenc", "Sequencer", 5, "domain/en-completion-top5");
 
   // Mixed CN-EN terms (en_dicts/cn_en.txt)
   check_top1(sid, "aimoxing", "AI模型", "domain/cn_en");
@@ -1230,10 +1341,25 @@ int main(int argc, char **argv) {
   check_top1(sid, "mini", "迷你", "no-hijack");
   check_top1(sid, "cuda", "粗大", "no-hijack");
   check_in_topN(sid, "cuda", "CUDA", 5, "no-hijack/cuda-top5");
+  // 11 restored high-frequency Chinese 简拼 words (demoted from custom_phrase.txt)
+  check_top1(sid, "bug", "不过", "no-hijack/restored");
+  check_top1(sid, "cli", "处理", "no-hijack/restored");
+  check_top1(sid, "jit", "集团", "no-hijack/restored");
+  check_top1(sid, "ndi", "年底", "no-hijack/restored");
+  check_top1(sid, "dit", "地图", "no-hijack/restored");
+  check_top1(sid, "pip", "批评", "no-hijack/restored");
+  check_top1(sid, "nat", "那天", "no-hijack/restored");
+  check_top1(sid, "sdi", "上帝", "no-hijack/restored");
+  check_top1(sid, "dpo", "打破", "no-hijack/restored");
+  check_top1(sid, "ppo", "婆婆", "no-hijack/restored");
+  check_top1(sid, "sla", "沙拉", "no-hijack/restored");
   printf("  [INFO] Domain & no-hijack suite: %d/%d passed\n",
          (g_pass + g_fail - dom_start) - (g_fail - dom_fail0), (g_pass + g_fail - dom_start));
 
   // --- C. Long-Sentence Octagram Grammar Accuracy Tests (wanxiang-lts-zh-hans.gram) ---
+  api->destroy_session(sid);
+  sid = api->create_session();
+  api->select_schema(sid, "rime_ice");
   int gram_start = g_pass + g_fail;
   int gram_fail0 = g_fail;
   check_top1(sid, "zhuzailiwu", "住在里屋", "octagram/ctx1");
@@ -1339,7 +1465,7 @@ CEOF
     fi
     if grep -q "use grammar: wanxiang-lts-zh-hans" "$bench_stderr" && grep -q "loading gram db:" "$bench_stderr"; then
       local gram_line
-      gram_line="$(grep "found double array image of size" "$bench_stderr" | head -n 1 || grep "loading gram db:" "$bench_stderr" | head -n 1)"
+      gram_line="$(grep -m 1 "found double array image of size" "$bench_stderr" || grep -m 1 "loading gram db:" "$bench_stderr" || true)"
       pass "Octagram grammar model wanxiang-lts-zh-hans loaded ($gram_line)"
     else
       fail "Octagram grammar model wanxiang-lts-zh-hans did NOT load (check $bench_stderr)"
@@ -1394,6 +1520,25 @@ print(m.group(1).strip() if m else "")
     pass "Google Drive RimeSync directory is writable"
   else
     fail "Google Drive RimeSync directory is NOT writable: $sync_dir"
+  fi
+
+  local backup_root="$sync_dir/custom_dicts_backup"
+  local rel backup_ok=true backup_checked=0
+  for rel in \
+    "cn_dicts/domain_tech_vp.dict.yaml" \
+    "en_dicts/en_domain.dict.yaml" \
+    "en_dicts/cn_en.txt"; do
+    local src="$RIME_USER_DIR/$rel"
+    local dst="$backup_root/$rel"
+    if [[ -f "$src" && -f "$dst" ]] && cmp -s "$src" "$dst"; then
+      backup_checked=$((backup_checked + 1))
+    else
+      fail "custom_dicts_backup out of sync or missing: $rel"
+      backup_ok=false
+    fi
+  done
+  if [[ "$backup_ok" == true ]]; then
+    pass "Google Drive custom_dicts_backup matches all $backup_checked custom dict files"
   fi
 }
 

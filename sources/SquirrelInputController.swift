@@ -31,7 +31,7 @@ final class SquirrelInputController: IMKInputController {
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
   private var notificationObservers: [NSObjectProtocol] = []
-  private var hasPendingReservedComments = false
+  private var pendingReservedComments: [ReservedPropertyKey: Set<Int>?] = [:]
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -75,10 +75,13 @@ final class SquirrelInputController: IMKInputController {
       let rimeModifiers: UInt32 = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
       let eventKeyCode = event.keyCode
       var sentKey = false
+      var anyHandled = false
 
       if changes.contains(.capsLock) {
         // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
-        _ = processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue)
+        if processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue) {
+          anyHandled = true
+        }
         sentKey = true
       }
 
@@ -93,13 +96,15 @@ final class SquirrelInputController: IMKInputController {
         }
       }
       for (keycode, modifier) in buffer {
-        _ = processKey(keycode, modifiers: modifier)
+        if processKey(keycode, modifiers: modifier) {
+          anyHandled = true
+        }
         sentKey = true
       }
 
       lastModifiers = modifiers
       let rimeRelevantChanges = changes.intersection([.capsLock, .shift, .control, .option, .command])
-      if sentKey && rimeRelevantChanges != [.command] {
+      if sentKey && (anyHandled || rimeRelevantChanges != [.command]) {
         rimeUpdate()
       }
 
@@ -155,7 +160,7 @@ final class SquirrelInputController: IMKInputController {
     let currentCaretPos = Int(rimeAPI.get_caret_pos(session))
     guard let input = rimeAPI.get_input(session) else { return false }
     let inputStr = String(cString: input)
-    let currentIndex = safeIndex(in: inputStr, utf8Offset: currentCaretPos)
+    let currentIndex = Self.safeIndex(in: inputStr, utf8Offset: currentCaretPos)
     let newIndex: String.Index
     if forward {
       guard currentIndex > inputStr.startIndex else { return false }
@@ -168,6 +173,15 @@ final class SquirrelInputController: IMKInputController {
     rimeAPI.set_caret_pos(session, newCaretPos)
     rimeUpdate()
     return true
+  }
+
+  static func safeIndex(in string: String, utf8Offset: Int) -> String.Index {
+    let clampedOffset = max(0, utf8Offset)
+    var idx = string.utf8.index(string.utf8.startIndex, offsetBy: clampedOffset, limitedBy: string.utf8.endIndex) ?? string.utf8.endIndex
+    while idx > string.startIndex && String.Index(idx, within: string) == nil {
+      idx = string.utf8.index(before: idx)
+    }
+    return String.Index(idx, within: string) ?? string.startIndex
   }
 
   override func recognizedEvents(_ sender: Any!) -> Int {
@@ -245,7 +259,7 @@ final class SquirrelInputController: IMKInputController {
     client = nil
     lastClientObject = nil
     specialCommentIndices = [:]
-    hasPendingReservedComments = false
+    pendingReservedComments.removeAll()
   }
 
   override func hidePalettes() {
@@ -330,17 +344,16 @@ final class SquirrelInputController: IMKInputController {
       rimeUpdate(clearReservedComments: false)
     case .commentHighlight, .commentWarning:
       if rawValue.isEmpty {
-        specialCommentIndices.removeValue(forKey: key)
+        pendingReservedComments.updateValue(nil, forKey: key)
       } else {
         let parsed = try ReservedPropertyValue.parse(rawValue)
         let indices = try parsed.indices()
         if indices.isEmpty {
-          specialCommentIndices.removeValue(forKey: key)
+          pendingReservedComments.updateValue(nil, forKey: key)
         } else {
-          specialCommentIndices[key] = indices
+          pendingReservedComments.updateValue(indices, forKey: key)
         }
       }
-      hasPendingReservedComments = true
     }
   }
 
@@ -420,7 +433,7 @@ private extension SquirrelInputController {
     syncedLinear = nil
     syncedVertical = nil
     specialCommentIndices = [:]
-    hasPendingReservedComments = false
+    pendingReservedComments.removeAll()
 
     if session != 0 {
       updateAppOptions()
@@ -488,15 +501,6 @@ private extension SquirrelInputController {
     }
   }
 
-  func safeIndex(in string: String, utf8Offset: Int) -> String.Index {
-    let clampedOffset = max(0, utf8Offset)
-    var idx = string.utf8.index(string.utf8.startIndex, offsetBy: clampedOffset, limitedBy: string.utf8.endIndex) ?? string.utf8.endIndex
-    while idx > string.startIndex && String.Index(idx, within: string) == nil {
-      idx = string.utf8.index(before: idx)
-    }
-    return String.Index(idx, within: string) ?? string.startIndex
-  }
-
   func destroySession() {
     if session != 0 {
       _ = rimeAPI.destroy_session(session)
@@ -546,10 +550,19 @@ private extension SquirrelInputController {
   // Preserve reserved comment marks when librime requests a UI-only refresh.
   // swiftlint:disable:next cyclomatic_complexity
   func rimeUpdate(clearReservedComments: Bool = true) {
-    if clearReservedComments && !hasPendingReservedComments {
+    if clearReservedComments {
       specialCommentIndices = [:]
     }
-    hasPendingReservedComments = false
+    if !pendingReservedComments.isEmpty {
+      for (key, value) in pendingReservedComments {
+        if let indices = value {
+          specialCommentIndices[key] = indices
+        } else {
+          specialCommentIndices.removeValue(forKey: key)
+        }
+      }
+      pendingReservedComments.removeAll()
+    }
     rimeConsumeCommittedText()
     syncSchemaIfNeeded()
 
@@ -557,9 +570,9 @@ private extension SquirrelInputController {
     if rimeAPI.get_context(session, &ctx) {
       let preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
 
-      let start = safeIndex(in: preedit, utf8Offset: Int(ctx.composition.sel_start))
-      let end = max(start, safeIndex(in: preedit, utf8Offset: Int(ctx.composition.sel_end)))
-      let caretPos = safeIndex(in: preedit, utf8Offset: Int(ctx.composition.cursor_pos))
+      let start = Self.safeIndex(in: preedit, utf8Offset: Int(ctx.composition.sel_start))
+      let end = max(start, Self.safeIndex(in: preedit, utf8Offset: Int(ctx.composition.sel_end)))
+      let caretPos = Self.safeIndex(in: preedit, utf8Offset: Int(ctx.composition.cursor_pos))
 
       if inlineCandidate {
         var candidatePreview = ctx.commit_text_preview.map { String(cString: $0) } ?? ""
@@ -598,11 +611,11 @@ private extension SquirrelInputController {
         }
         // preedit can contain additional prompt text before start:
         // ^(prompt)[selection]$
-        let previewStart = safeIndex(in: candidatePreview, utf8Offset: Int(ctx.composition.sel_start))
+        let previewStart = Self.safeIndex(in: candidatePreview, utf8Offset: Int(ctx.composition.sel_start))
         let previewStartUTF16 = previewStart.utf16Offset(in: candidatePreview)
         let previewCaretUTF16: Int
         if caretPos <= start {
-          previewCaretUTF16 = safeIndex(in: candidatePreview, utf8Offset: Int(ctx.composition.cursor_pos)).utf16Offset(in: candidatePreview)
+          previewCaretUTF16 = Self.safeIndex(in: candidatePreview, utf8Offset: Int(ctx.composition.cursor_pos)).utf16Offset(in: candidatePreview)
         } else {
           previewCaretUTF16 = endOfPreviewUTF16
         }

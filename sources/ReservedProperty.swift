@@ -24,9 +24,9 @@ struct ReservedPropertyValue {
     if !raw.contains("=") {
       return ReservedPropertyValue(fields: [defaultField: raw])
     }
-    // URLComponents needs a scheme-less URL with a leading "?", and "#" would start a fragment.
-    let escaped = raw.replacingOccurrences(of: "#", with: "%23")
-    if let queryItems = URLComponents(string: "?\(escaped)")?.queryItems {
+    var comps = URLComponents()
+    comps.query = raw
+    if let queryItems = comps.queryItems {
       let pairs = queryItems.map { ($0.name, $0.value ?? "") }
       let dict = Dictionary(pairs, uniquingKeysWith: { _, new in new })
       return ReservedPropertyValue(fields: dict)

@@ -18,11 +18,29 @@ PLIST_BUDDY="/usr/libexec/PlistBuddy"
 BUNDLE_ID="im.rime.inputmethod.Squirrel"
 BUNDLE_VERSION="1.1.2"
 BUNDLE_DISPLAY_NAME="Squirrel Input Method"
-MIN_MACOS_VERSION="13.0"
+MIN_MACOS_VERSION="15.0"
 SWIFT_TARGET="arm64-apple-macosx15.0"
 
 BUILD_ONLY=false
 FLUSH_ICONS=false
+STAGE_DIR=""
+
+resolve_tmpdir() {
+  local base="${TMPDIR:-}"
+  if [[ -z "$base" ]]; then
+    base="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+  fi
+  base="${base:-/tmp}"
+  base="${base%/}"
+  printf '%s' "${base:-/tmp}"
+}
+
+cleanup_stage_dir() {
+  if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup_stage_dir EXIT
 
 usage() {
   cat <<'EOF'
@@ -362,7 +380,8 @@ assemble_bundle() {
 sign_bundle() {
   local bundle="$1"
   local contents="$bundle/Contents"
-  local sparkle_ver="$contents/Frameworks/Sparkle.framework/Versions/B"
+  local sparkle_ver
+  sparkle_ver="$(cd "$contents/Frameworks/Sparkle.framework/Versions/Current" && pwd -P)"
 
   log "Signing $bundle inside-out (ad-hoc)..."
   codesign --force --sign - "$contents/Frameworks/librime.1.dylib"
@@ -384,7 +403,9 @@ sign_bundle() {
 }
 
 stop_running_squirrel() {
-  if ! pgrep -u "$(id -u)" -x Squirrel >/dev/null 2>&1; then
+  local uid
+  uid="$(id -u)"
+  if ! pgrep -u "$uid" -x Squirrel >/dev/null 2>&1; then
     return 0
   fi
 
@@ -395,20 +416,68 @@ stop_running_squirrel() {
 
   local i
   for i in $(seq 1 50); do
-    if ! pgrep -u "$(id -u)" -x Squirrel >/dev/null 2>&1; then
+    if ! pgrep -u "$uid" -x Squirrel >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
   done
 
   log "Squirrel still running after --quit; sending SIGTERM..."
-  pkill -TERM -u "$(id -u)" -x Squirrel >/dev/null 2>&1 || true
+  pkill -TERM -u "$uid" -x Squirrel >/dev/null 2>&1 || true
   for i in $(seq 1 30); do
-    if ! pgrep -u "$(id -u)" -x Squirrel >/dev/null 2>&1; then
+    if ! pgrep -u "$uid" -x Squirrel >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
   done
+
+  log "Squirrel still running after SIGTERM; escalating to SIGKILL..."
+  pkill -KILL -u "$uid" -x Squirrel >/dev/null 2>&1 || true
+  for i in $(seq 1 20); do
+    if ! pgrep -u "$uid" -x Squirrel >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  die "Failed to stop running Squirrel process (PIDs: $(pgrep -u "$uid" -x Squirrel | tr '\n' ' '))"
+}
+
+sync_custom_dicts_backup() {
+  local inst_yaml="$RIME_USER_DIR/installation.yaml"
+  [[ -f "$inst_yaml" ]] || return 0
+
+  local sync_dir
+  sync_dir="$(python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^\s*sync_dir\s*:\s*[\"\x27]?([^\"\x27\n#]+?)[\"\x27]?\s*$", text, re.M)
+print(m.group(1).strip() if m else "")
+' "$inst_yaml")"
+
+  if [[ -z "$sync_dir" || ! -d "$sync_dir" || ! -w "$sync_dir" ]]; then
+    log "Skipping custom_dicts_backup sync (sync_dir unavailable or not writable)"
+    return 0
+  fi
+
+  local backup_root="$sync_dir/custom_dicts_backup"
+  local rel src dst copied=0 unchanged=0
+  for rel in \
+    "cn_dicts/domain_tech_vp.dict.yaml" \
+    "en_dicts/en_domain.dict.yaml" \
+    "en_dicts/cn_en.txt"; do
+    src="$RIME_USER_DIR/$rel"
+    [[ -f "$src" ]] || continue
+    dst="$backup_root/$rel"
+    mkdir -p "$(dirname "$dst")"
+    if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+      unchanged=$((unchanged + 1))
+    else
+      cp -f "$src" "$dst"
+      copied=$((copied + 1))
+    fi
+  done
+  log "Synced custom_dicts_backup -> $backup_root ($copied updated, $unchanged unchanged)"
 }
 
 flush_icon_caches() {
@@ -424,21 +493,21 @@ flush_icon_caches() {
 }
 
 deploy_atomically() {
-  local stage_dir
-  stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/squirrel-deploy.XXXXXX")"
-  trap 'rm -rf "${stage_dir:-}"' EXIT
+  local tmp_base
+  tmp_base="$(resolve_tmpdir)"
+  STAGE_DIR="$(mktemp -d "$tmp_base/squirrel-deploy.XXXXXX")"
 
   mkdir -p "$INSTALL_ROOT"
   log "Staging bundle outside $INSTALL_ROOT..."
-  cp -RP "$APP_BUNDLE" "$stage_dir/Squirrel.app"
-  codesign --verify --deep --strict "$stage_dir/Squirrel.app"
+  cp -RP "$APP_BUNDLE" "$STAGE_DIR/Squirrel.app"
+  codesign --verify --deep --strict "$STAGE_DIR/Squirrel.app"
 
   stop_running_squirrel
 
   # Atomic swap into ~/Library/Input Methods prevents imklaunchagent from calling
   # CFBundleCreate on a half-copied bundle and poisoning its path cache with status=-50.
   rm -rf "$INSTALL_APP"
-  mv "$stage_dir/Squirrel.app" "$INSTALL_APP"
+  mv "$STAGE_DIR/Squirrel.app" "$INSTALL_APP"
   codesign --verify --deep --strict "$INSTALL_APP"
   log "Atomically deployed to $INSTALL_APP"
 
@@ -453,6 +522,7 @@ deploy_atomically() {
     "$INSTALL_APP/Contents/MacOS/rime_deployer" --build \
       "$RIME_USER_DIR" \
       "$INSTALL_APP/Contents/SharedSupport"
+    sync_custom_dicts_backup
   else
     log "Skipping rime_deployer --build ($RIME_USER_DIR does not exist)"
   fi
@@ -462,10 +532,10 @@ deploy_atomically() {
   fi
 
   # Clean launch-loop guard file so rapid dev deploys never trigger false problematic-launch alerts.
-  rm -f "${TMPDIR%/}/squirrel_launch.json"
+  rm -f "$tmp_base/squirrel_launch.json"
 
-  rm -rf "$stage_dir"
-  trap - EXIT
+  rm -rf "$STAGE_DIR"
+  STAGE_DIR=""
 }
 
 main() {

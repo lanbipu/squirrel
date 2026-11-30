@@ -37,15 +37,15 @@ The Xcode project is organized around one app target, `Squirrel.app`, plus bundl
    - `--enable-input-source`, `--disable-input-source`, `--select-input-source`
    - `--build`
    - `--ascii`, `--nascii`, `--getascii`
-2. If no maintenance command is handled, it creates an `IMKServer` using `InputMethodConnectionName` from `Info.plist`.
-3. It creates `NSApplication.shared`, assigns `SquirrelApplicationDelegate`, sets accessory activation policy, and changes the current directory to `Bundle.main.sharedSupportPath`. This is important because OpenCC/librime configuration may use relative dictionary paths.
-4. It runs a quick problematic-launch detector to avoid repeated crash/freeze loops from bad configuration.
-5. Normal startup calls:
+2. If no maintenance command is handled, it constructs `SquirrelApplicationDelegate` and runs `problematicLaunchDetected()` **before** creating `IMKServer` or `NSApplication` to avoid repeated crash/freeze loops from bad configuration.
+3. It creates an `IMKServer` using `InputMethodConnectionName` from `Info.plist`, initializes `NSApplication.shared`, assigns the delegate, sets accessory activation policy, and changes the current directory to `Bundle.main.sharedSupportPath`. This is important because OpenCC/librime configuration may use relative dictionary paths.
+4. It runs `app.run()` inside `withExtendedLifetime((server, delegate))`.
+5. `applicationWillFinishLaunching(_:)` sets up the notification delegate, creates the shared `SquirrelPanel`, registers observers, and calls:
    - `setupRime()`
    - `startRime(fullCheck: false)`
    - `loadSettings()`
-   - `app.run()`
-6. On app-run return, it calls `rimeAPI.finalize()`.
+   Sparkle's lazy `updateController` is deferred to `applicationDidFinishLaunching(_:)`.
+6. On `app.run()` return, it calls `delegate.shutdownRime()` (idempotent `isRimeRunning`-guarded finalization).
 
 ## Global Librime Initialization
 
@@ -60,8 +60,8 @@ The Xcode project is organized around one app target, `Squirrel.app`, plus bundl
 - `startRime(fullCheck:)` calls `rimeAPI.initialize(nil)`, then `start_maintenance(fullCheck)`. On successful maintenance it deploys `squirrel.yaml` with the `config_version` marker.
 - `loadSettings()` opens base `squirrel` config, refreshes notification/status-icon settings, and loads light/dark panel themes.
 - `loadSettings(for schemaID:)` opens the active schema config and, when it has a `style` section, overlays schema-specific panel style. Otherwise it falls back to base config.
-- `shutdownRime()` closes config and calls `rimeAPI.finalize()`.
-- `applicationShouldTerminate(_:)` calls `cleanup_all_sessions()` before termination.
+- `shutdownRime()` closes config, clears `loadedSchemaID`, and calls `rimeAPI.finalize()` once (guarded by `isRimeRunning`).
+- `applicationShouldTerminate(_:)` calls `cleanup_all_sessions()` when `isRimeRunning` is true before termination.
 
 Do not initialize/finalize librime from individual input controllers. Controllers own sessions; the application delegate owns the backend lifetime.
 
@@ -89,10 +89,10 @@ The critical loop is `handle(_:client:) -> Bool` in `SquirrelInputController`.
 4. For `.flagsChanged`:
    - Compute changed modifier flags by comparing with `lastModifiers`.
    - Convert modifiers with `SquirrelKeycode.osxModifiersToRime`.
-   - Validate or infer modifier keycode. This protects against remote desktop tools sending bogus keycode 0 for modifier events.
+   - Translate per-flag modifier keycodes via `SquirrelKeycode.modifierKeycode(for:eventKeyCode:)`. This handles right-side modifiers and protects against remote desktop tools sending bogus keycode 0 for modifier events.
    - Handle caps lock specially because librime expects `XK_Caps_Lock` before lock-mask state changes.
    - Process modifier releases before presses to handle delayed release events.
-   - Update `lastModifiers` and call `rimeUpdate()`.
+   - Update `lastModifiers` and call `rimeUpdate()` when a key was sent and either librime handled it or the change was not a pure Command transition.
 5. For `.keyDown`:
    - Ignore Command-modified shortcuts so the client application receives them.
    - Choose `charactersIgnoringModifiers` or `characters` depending on modifiers and ASCII/non-ASCII behavior.
@@ -120,15 +120,16 @@ The critical loop is `handle(_:client:) -> Bool` in `SquirrelInputController`.
 
 Main sequence:
 
-1. Clear reserved comment UI hints unless the caller explicitly preserves them.
+1. Clear `specialCommentIndices` unless `clearReservedComments` is `false`, then apply and clear any staged `pendingReservedComments`.
 2. `rimeConsumeCommittedText()` calls `get_commit`, inserts committed text into the client, frees the commit struct, resets local preedit, and hides the panel.
-3. `get_status` detects schema changes:
+3. `syncSchemaIfNeeded()` checks `get_current_schema` (into a stack temporary buffer) to detect schema changes without allocating a full `RimeStatus`:
    - reloads schema-specific settings through the app delegate;
    - calculates `inlinePreedit` and `inlineCandidate` using panel config plus librime options (`no_inline`, `inline`);
-   - sets librime `soft_cursor` to the inverse of inline preedit.
+   - sets librime `soft_cursor` to the inverse of inline preedit;
+   - synchronizes `_linear` and `_vertical` layout options.
 4. `get_context` reads composition and menu state:
    - preedit string;
-   - selected segment byte offsets converted to Swift indices;
+   - selected segment byte offsets converted to Swift indices via `safeIndex(in:utf8Offset:)`;
    - cursor position;
    - candidate texts, comments, labels, page number, last-page flag, highlighted index.
 5. It updates marked text through `show(preedit:selRange:caretPos:)`.
@@ -137,7 +138,7 @@ Main sequence:
 
 The text path is:
 
-`NSEvent` -> `SquirrelInputController.handle` -> `processKey` -> `rimeAPI.process_key` -> `rimeUpdate` -> `get_commit`/`get_status`/`get_context` -> `client.insertText` and/or `client.setMarkedText` plus `SquirrelPanel.update`.
+`NSEvent` -> `SquirrelInputController.handle` -> `processKey` -> `rimeAPI.process_key` -> `rimeUpdate` -> `get_commit`/`get_current_schema`/`get_context` -> `client.insertText` and/or `client.setMarkedText` plus `SquirrelPanel.update`.
 
 ## Marked Text and Commit Rules
 
@@ -187,9 +188,9 @@ Mouse and scroll events on the panel are forwarded back to the input controller:
 `SquirrelView` owns the drawing and hit-testing model.
 
 - It uses an `NSTextView` with TextKit 2 layout to measure actual rendered text segments.
-- `contentRect` and `contentRect(range:)` enumerate text layout segments to compute bounds.
-- `draw(_:)` builds Core Graphics paths for panel background, preedit background, candidate backgrounds, highlighted candidate, highlighted preedit range, border, shadow, and paging controls.
-- `shape` is also used as the panel background mask and hit-test region.
+- `contentRect` reads O(1) TextKit 2 `usageBoundsForTextContainer`, while `contentRect(range:)` enumerates text layout segments for a specific range.
+- `wantsUpdateLayer = true` + `updateLayer()` updates persistent `CAShapeLayer` sublayers (zero backing bitmap) with Retina `contentsScale` synchronization and dynamic appearance color resolution via `performAsCurrentDrawingAppearance`.
+- `backgroundHitPath` defines the panel hit-test region; `shape` is populated only when `theme.translucency` is enabled to mask the backdrop view.
 - `click(at:)` maps mouse points back into TextKit offsets and candidate/preedit ranges.
 
 When changing panel layout, preserve the order: set attributed text, set layout orientation, force layout, measure, draw paths, then show/reposition.
@@ -200,8 +201,7 @@ When changing panel layout, preserve the order: set attributed text, set layout 
 
 - `openBaseConfig()` opens `squirrel` config.
 - `open(schemaID:baseConfig:)` opens schema config and falls back to base config for missing values.
-- `getBool`, `getDouble`, `getString`, and `getColor` cache successful reads.
-- `getAppOptions(_:)` reads boolean options under `app_options/<bundle-id>`.
+- `getBool`, `getDouble`, `getString`, and `getColor` (keyed by `(option, colorSpace)`) cache both positive and negative (`nil`) lookups; `getAppOptions(_:)` caches per-bundle-ID boolean option maps. `close()` clears all caches and guards subsequent reads on `isOpen`.
 
 `SquirrelTheme.load(config:dark:)` reads global `style/*`, then optional preset color scheme settings. Per-color-scheme values can override style values for layout, color, fonts, alpha, spacing, and candidate formatting.
 
@@ -231,7 +231,7 @@ The finalization fallback is important: some macOS/input-source switch paths may
 
 - `deploy/start`, `deploy/success`, `deploy/failure`: show user notifications.
 - `option`: parses enabled/disabled option names, gets abbreviated and long state labels from librime, updates status icon for `ascii_mode`, and optionally shows a status message on the panel.
-- `property` where the value starts with `_` and contains `=`: treats it as a reserved frontend property and calls `handleReservedProperty(...)` on the current panel input controller on the main actor.
+- `property` where the value starts with `_` and contains `=`: treats it as a reserved frontend property and calls `handleReservedProperty(...)` on the current panel input controller synchronously when already on the main thread (or via `DispatchQueue.main.async` from background threads).
 - `schema`: when notifications are enabled, extracts and shows schema name.
 
 Reserved properties currently include:
