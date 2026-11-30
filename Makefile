@@ -163,14 +163,25 @@ SQUIRREL_APP_ROOT = $(DSTROOT)/Squirrel.app
 permission-check:
 	[ -w "$(DSTROOT)" ] && [ -w "$(SQUIRREL_APP_ROOT)" ] || sudo chown -R ${USER} "$(DSTROOT)"
 
+# Stage outside $(DSTROOT) and move atomically into place so imklaunchagent
+# (which watches Input Methods directories) never calls CFBundleCreate on a
+# partially copied bundle before Contents/Info.plist exists.
 install-debug: debug permission-check
-	rm -rf "$(SQUIRREL_APP_ROOT)"
-	cp -R $(DERIVED_DATA_PATH)/Build/Products/Debug/Squirrel.app "$(DSTROOT)"
+	set -e; \
+	stage=$$(mktemp -d "$${TMPDIR:-/tmp}/squirrel-install.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	cp -R "$(DERIVED_DATA_PATH)/Build/Products/Debug/Squirrel.app" "$$stage/Squirrel.app"; \
+	rm -rf "$(SQUIRREL_APP_ROOT)"; \
+	mv "$$stage/Squirrel.app" "$(SQUIRREL_APP_ROOT)"
 	DSTROOT="$(DSTROOT)" RIME_NO_PREBUILD=1 bash scripts/postinstall
 
 install-release: release permission-check
-	rm -rf "$(SQUIRREL_APP_ROOT)"
-	cp -R $(DERIVED_DATA_PATH)/Build/Products/Release/Squirrel.app "$(DSTROOT)"
+	set -e; \
+	stage=$$(mktemp -d "$${TMPDIR:-/tmp}/squirrel-install.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	cp -R "$(DERIVED_DATA_PATH)/Build/Products/Release/Squirrel.app" "$$stage/Squirrel.app"; \
+	rm -rf "$(SQUIRREL_APP_ROOT)"; \
+	mv "$$stage/Squirrel.app" "$(SQUIRREL_APP_ROOT)"
 	DSTROOT="$(DSTROOT)" bash scripts/postinstall
 
 .PHONY: clean clean-deps

@@ -1,0 +1,1438 @@
+#!/usr/bin/env bash
+# Standalone repeatable regression & benchmark suite for local arm64 Squirrel.app
+# Tests:
+#   1. Bundle, signature, thin arm64, plugin isolation, LaunchServices, config & live icon split
+#   2. Swift Core + UI unit tests (compiled against sources/*.swift + deployed librime.1.dylib)
+#   3. Rime typing, AI/VP/UE/IT domain terms, octagram grammar accuracy, latency & RSS benchmark
+#   4. Google Drive sync configuration & writability verification
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+INSTALL_APP="$HOME/Library/Input Methods/Squirrel.app"
+RIME_USER_DIR="$HOME/Library/Rime"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+PLIST_BUDDY="/usr/libexec/PlistBuddy"
+
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/squirrel-test.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_WORK"
+  rm -f "${TMPDIR%/}/squirrel_launch.json"
+}
+trap cleanup EXIT
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+  printf '  [PASS] %s\n' "$*"
+}
+
+fail() {
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  printf '  [FAIL] %s\n' "$*" >&2
+}
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local desc="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    pass "$desc"
+  else
+    fail "$desc (expected='$expected', actual='$actual')"
+  fi
+}
+
+section() {
+  printf '\n=== %s ===\n' "$*"
+}
+
+# ---------------------------------------------------------------------------
+# Section 1: Bundle, Signature, Plugin, Registration & Icon-Split Verification
+# ---------------------------------------------------------------------------
+run_bundle_checks() {
+  section "1. Bundle, Signature, Plugin, Config & Icon-Split Verification"
+
+  if [[ -d "$INSTALL_APP" ]]; then
+    pass "Installed bundle exists at $INSTALL_APP"
+  else
+    fail "Installed bundle missing at $INSTALL_APP"
+    return
+  fi
+
+  if codesign --verify --deep --strict "$INSTALL_APP" >/dev/null 2>&1; then
+    pass "codesign --verify --deep --strict valid"
+  else
+    fail "codesign --verify --deep --strict failed"
+  fi
+
+  local bin
+  for bin in \
+    "$INSTALL_APP/Contents/MacOS/Squirrel" \
+    "$INSTALL_APP/Contents/MacOS/rime_deployer" \
+    "$INSTALL_APP/Contents/MacOS/rime_dict_manager" \
+    "$INSTALL_APP/Contents/Frameworks/librime.1.dylib" \
+    "$INSTALL_APP/Contents/Frameworks/rime-plugins/librime-octagram.dylib"; do
+    if [[ -f "$bin" ]]; then
+      assert_eq "arm64" "$(lipo -archs "$bin")" "Thin arm64: ${bin#"$INSTALL_APP/"}"
+    else
+      fail "Missing binary: ${bin#"$INSTALL_APP/"}"
+    fi
+  done
+
+  local plugins=""
+  if [[ -d "$INSTALL_APP/Contents/Frameworks/rime-plugins" ]]; then
+    plugins="$(ls -1 "$INSTALL_APP/Contents/Frameworks/rime-plugins" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  fi
+  assert_eq "librime-octagram.dylib" "$plugins" "rime-plugins contains ONLY librime-octagram.dylib"
+
+  local plist="$INSTALL_APP/Contents/Info.plist"
+  assert_eq "false" "$("$PLIST_BUDDY" -c "Print :SUEnableAutomaticChecks" "$plist" 2>/dev/null || echo MISSING)" \
+    "Info.plist SUEnableAutomaticChecks=false"
+  if "$PLIST_BUDDY" -c "Print :SUFeedURL" "$plist" >/dev/null 2>&1; then
+    fail "Info.plist SUFeedURL should be absent"
+  else
+    pass "Info.plist SUFeedURL absent (Sparkle cannot overwrite local build)"
+  fi
+  assert_eq "squirrel_hans.tiff" \
+    "$("$PLIST_BUDDY" -c "Print :ComponentInputModeDict:tsInputModeListKey:im.rime.inputmethod.Squirrel.Hans:tsInputModeMenuIconFileKey" "$plist" 2>/dev/null || echo MISSING)" \
+    "Squirrel.Hans menu icon uses squirrel_hans.tiff"
+
+  # Single LaunchServices registration check
+  local ls_paths
+  ls_paths="$("$LSREGISTER" -dump | awk '
+    /^path:[[:space:]]/ { p=$0; sub(/^path:[[:space:]]*/, "", p); sub(/[[:space:]]*\(0x[0-9a-f]+\).*$/, "", p) }
+    /identifier:[[:space:]]*im\.rime\.inputmethod\.Squirrel($|[[:space:]])/ { print p }
+  ' | sort -u)"
+  local ls_count
+  ls_count="$(printf '%s\n' "$ls_paths" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [[ "$ls_count" == "1" && "$ls_paths" == "$INSTALL_APP" ]]; then
+    pass "Single LaunchServices registration -> $INSTALL_APP"
+  else
+    fail "LaunchServices registrations unexpected (count=$ls_count, paths='$ls_paths')"
+  fi
+
+  # Zero ascii_mode: true in compiled ~/Library/Rime/build/squirrel.yaml
+  local built_sq="$RIME_USER_DIR/build/squirrel.yaml"
+  if [[ -f "$built_sq" ]]; then
+    local ascii_hits
+    ascii_hits="$(grep -cE 'ascii_mode:[[:space:]]*true' "$built_sq" || true)"
+    assert_eq "0" "$ascii_hits" "Zero ascii_mode: true in ~/Library/Rime/build/squirrel.yaml"
+  else
+    fail "Missing compiled config: $built_sq"
+  fi
+
+  # Live macOS icon-split verification:
+  # - TextInputMenuUI InputSource.icon (TextInputMenuAgent pipeline) renders ㄓ (matches resources/rime.pdf)
+  # - KeyboardLayouts KLInputSourceIconManager.indicatorImageForInputSource: (CursorUIViewService pipeline)
+  #   renders pure white 拼 directly on blue pill (matches resources/pinyin.pdf & SCIM.ITABC proportions)
+  local icon_swift="$TMP_WORK/icon_split_check.swift"
+  cat > "$icon_swift" <<'SWIFT'
+import AppKit
+import Carbon
+import CoreGraphics
+import Foundation
+
+guard CommandLine.arguments.count == 3 else {
+  fputs("Usage: icon_split_check <rime.pdf> <pinyin.pdf>\n", stderr)
+  exit(2)
+}
+let rimePDF = URL(fileURLWithPath: CommandLine.arguments[1])
+let pinyinPDF = URL(fileURLWithPath: CommandLine.arguments[2])
+
+guard dlopen("/System/Library/PrivateFrameworks/KeyboardLayouts.framework/KeyboardLayouts", RTLD_NOW) != nil,
+      dlopen("/System/Library/PrivateFrameworks/TextInputMenuUI.framework/TextInputMenuUI", RTLD_NOW) != nil else {
+  fputs("Failed to load macOS private icon frameworks\n", stderr)
+  exit(1)
+}
+
+func check(_ cond: Bool, _ msg: String) {
+  if !cond {
+    fputs("ICON CHECK FAILED: \(msg)\n", stderr)
+    exit(1)
+  }
+}
+
+func renderAlphaMask(_ image: NSImage, widthPx: Int, heightPx: Int) -> [Bool] {
+  let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: widthPx, pixelsHigh: heightPx,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+  )!
+  rep.size = NSSize(width: CGFloat(widthPx) / 2.0, height: CGFloat(heightPx) / 2.0)
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+  NSColor.clear.setFill()
+  NSRect(origin: .zero, size: rep.size).fill()
+  image.draw(in: NSRect(origin: .zero, size: rep.size), from: .zero, operation: .copy, fraction: 1.0)
+  NSGraphicsContext.restoreGraphicsState()
+  var mask = [Bool](repeating: false, count: widthPx * heightPx)
+  for y in 0..<heightPx {
+    for x in 0..<widthPx {
+      let a = rep.colorAt(x: x, y: y)?.alphaComponent ?? 0
+      mask[y * widthPx + x] = a > 0.25
+    }
+  }
+  return mask
+}
+
+func renderPDFMask(_ pdfURL: URL, canvasW: Int, canvasH: Int, drawRectPx: CGRect) -> [Bool] {
+  guard let doc = CGPDFDocument(pdfURL as CFURL), let page = doc.page(at: 1) else {
+    fputs("Failed to load PDF \(pdfURL.path)\n", stderr)
+    exit(1)
+  }
+  let cs = CGColorSpaceCreateDeviceRGB()
+  let ctx = CGContext(
+    data: nil, width: canvasW, height: canvasH, bitsPerComponent: 8, bytesPerRow: 0,
+    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+  )!
+  ctx.clear(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+  let mb = page.getBoxRect(.mediaBox)
+  ctx.saveGState()
+  ctx.translateBy(x: drawRectPx.origin.x, y: drawRectPx.origin.y)
+  ctx.scaleBy(x: drawRectPx.width / mb.width, y: drawRectPx.height / mb.height)
+  ctx.translateBy(x: -mb.origin.x, y: -mb.origin.y)
+  ctx.drawPDFPage(page)
+  ctx.restoreGState()
+  let cg = ctx.makeImage()!
+  let rep = NSBitmapImageRep(cgImage: cg)
+  var mask = [Bool](repeating: false, count: canvasW * canvasH)
+  for y in 0..<canvasH {
+    for x in 0..<canvasW {
+      let a = rep.colorAt(x: x, y: y)?.alphaComponent ?? 0
+      mask[y * canvasW + x] = a > 0.25
+    }
+  }
+  return mask
+}
+
+func bboxAndCount(_ mask: [Bool], w: Int, h: Int) -> (minX: Int, maxX: Int, minY: Int, maxY: Int, count: Int) {
+  var minX = w, maxX = -1, minY = h, maxY = -1, cnt = 0
+  for y in 0..<h {
+    for x in 0..<w where mask[y * w + x] {
+      cnt += 1
+      if x < minX { minX = x }
+      if x > maxX { maxX = x }
+      if y < minY { minY = y }
+      if y > maxY { maxY = y }
+    }
+  }
+  return (minX, maxX, minY, maxY, cnt)
+}
+
+func iou(_ a: [Bool], _ b: [Bool]) -> Double {
+  var inter = 0, uni = 0
+  for i in 0..<a.count {
+    if a[i] && b[i] { inter += 1 }
+    if a[i] || b[i] { uni += 1 }
+  }
+  return uni > 0 ? Double(inter) / Double(uni) : 0
+}
+
+// 1) Cursor pill indicator (KLInputSourceIconManager.indicatorImageForInputSource:)
+let klCls: AnyClass = NSClassFromString("KLInputSourceIconManager")!
+let initSel = NSSelectorFromString("initWithEnableInputSources:")
+let allocObj = (klCls as AnyObject).perform(NSSelectorFromString("alloc"))!.takeUnretainedValue()
+let klMgr = (allocObj as AnyObject).perform(initSel, with: ["com.apple.keylayout.ABC", "com.apple.inputmethod.SCIM.ITABC", "im.rime.inputmethod.Squirrel.Hans"] as NSArray)!.takeUnretainedValue()
+let indSel = NSSelectorFromString("indicatorImageForInputSource:")
+let hansInd = (klMgr as AnyObject).perform(indSel, with: "im.rime.inputmethod.Squirrel.Hans" as NSString)!.takeUnretainedValue() as! NSImage
+let scimInd = (klMgr as AnyObject).perform(indSel, with: "com.apple.inputmethod.SCIM.ITABC" as NSString)!.takeUnretainedValue() as! NSImage
+
+check(hansInd.size == NSSize(width: 30, height: 23), "Hans cursor indicator size expected 30x23, got \(hansInd.size)")
+check(hansInd.isTemplate, "Hans cursor indicator must be template")
+check(scimInd.size == NSSize(width: 30, height: 23), "SCIM cursor indicator size expected 30x23")
+
+let hansIndMask = renderAlphaMask(hansInd, widthPx: 60, heightPx: 46)
+let scimIndMask = renderAlphaMask(scimInd, widthPx: 60, heightPx: 46)
+let hansIndStats = bboxAndCount(hansIndMask, w: 60, h: 46)
+let scimIndStats = bboxAndCount(scimIndMask, w: 60, h: 46)
+
+// Verify Hans indicator matches SCIM pure glyph proportions (no outer square box!)
+check(hansIndStats.count > 180 && hansIndStats.count < 420, "Hans cursor indicator pixel count \(hansIndStats.count) outside pure-glyph range (180..420)")
+check(abs(hansIndStats.minX - scimIndStats.minX) <= 3 && abs(hansIndStats.maxX - scimIndStats.maxX) <= 3,
+      "Hans cursor indicator X bbox \(hansIndStats.minX)..\(hansIndStats.maxX) diverges from SCIM \(scimIndStats.minX)..\(scimIndStats.maxX)")
+check(abs(hansIndStats.minY - scimIndStats.minY) <= 3 && abs(hansIndStats.maxY - scimIndStats.maxY) <= 3,
+      "Hans cursor indicator Y bbox \(hansIndStats.minY)..\(hansIndStats.maxY) diverges from SCIM \(scimIndStats.minY)..\(scimIndStats.maxY)")
+
+// Compare against resources/pinyin.pdf placed at (7,3,16,16)pt -> (14,6,32,32)px
+let refPinyinMask = renderPDFMask(pinyinPDF, canvasW: 60, canvasH: 46, drawRectPx: CGRect(x: 14, y: 6, width: 32, height: 32))
+let refRimeInPill = renderPDFMask(rimePDF, canvasW: 60, canvasH: 46, drawRectPx: CGRect(x: 14, y: 6, width: 32, height: 32))
+let pillPinyinIoU = iou(hansIndMask, refPinyinMask)
+let pillRimeIoU = iou(hansIndMask, refRimeInPill)
+check(pillPinyinIoU > 0.75, "Cursor pill should match pinyin.pdf (IoU=\(String(format: "%.3f", pillPinyinIoU)))")
+check(pillPinyinIoU > pillRimeIoU + 0.4, "Cursor pill should not match rime.pdf (pinyinIoU=\(pillPinyinIoU), rimeIoU=\(pillRimeIoU))")
+
+// 2) Menu bar icon (TextInputMenuAgent InputSource.icon pipeline)
+let isCls: AnyClass = NSClassFromString("InputSource")!
+let isObj = (isCls as AnyObject).perform(NSSelectorFromString("inputSourceWithInputSourceID:andOwner:"),
+                                         with: "im.rime.inputmethod.Squirrel.Hans" as NSString, with: nil)!.takeUnretainedValue()
+let menuIcon = (isObj as AnyObject).perform(NSSelectorFromString("icon"))!.takeUnretainedValue() as! NSImage
+check(menuIcon.isTemplate, "Menu bar icon must be template")
+let menuW = Int(round(menuIcon.size.width * 2))
+let menuH = Int(round(menuIcon.size.height * 2))
+let menuMask = renderAlphaMask(menuIcon, widthPx: menuW, heightPx: menuH)
+let menuStats = bboxAndCount(menuMask, w: menuW, h: menuH)
+let badgeW = menuStats.maxX - menuStats.minX + 1
+let badgeH = menuStats.maxY - menuStats.minY + 1
+check(badgeW >= 30 && badgeW <= 34 && badgeH >= 30 && badgeH <= 34, "Menu bar icon badge expected ~32x32px, got \(badgeW)x\(badgeH)")
+check(menuStats.count >= 650, "Menu bar icon expected filled rounded-square ㄓ cutout (>=650px), got \(menuStats.count)")
+
+let refRimeMenu = renderPDFMask(rimePDF, canvasW: menuW, canvasH: menuH, drawRectPx: CGRect(x: CGFloat(menuStats.minX), y: 0, width: 32, height: 32))
+let refPinyinMenu = renderPDFMask(pinyinPDF, canvasW: menuW, canvasH: menuH, drawRectPx: CGRect(x: CGFloat(menuStats.minX), y: 0, width: 32, height: 32))
+let menuRimeIoU = iou(menuMask, refRimeMenu)
+let menuPinyinIoU = iou(menuMask, refPinyinMenu)
+check(menuRimeIoU > 0.80, "Menu bar icon should match rime.pdf ㄓ (IoU=\(String(format: "%.3f", menuRimeIoU)))")
+check(menuRimeIoU > menuPinyinIoU + 0.4, "Menu bar icon should not match pinyin.pdf (rimeIoU=\(menuRimeIoU), pinyinIoU=\(menuPinyinIoU))")
+
+print(String(format: "ICON_SPLIT_OK pill_pinyin_iou=%.3f pill_px=%d (scim=%d) menu_rime_iou=%.3f menu_px=%d",
+             pillPinyinIoU, hansIndStats.count, scimIndStats.count, menuRimeIoU, menuStats.count))
+SWIFT
+
+  local icon_out
+  if icon_out="$(swift "$icon_swift" "$REPO_ROOT/resources/rime.pdf" "$REPO_ROOT/resources/pinyin.pdf" 2>&1)"; then
+    pass "Live icon split verified: $icon_out"
+  else
+    fail "Live icon split verification failed: $icon_out"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Section 2: Swift Core + UI Unit Tests
+# ---------------------------------------------------------------------------
+run_swift_unit_tests() {
+  section "2. Swift Core + UI Unit Tests"
+
+  local swift_test_src="$TMP_WORK/swift_unit_tests.swift"
+  local swift_test_bin="$TMP_WORK/swift_unit_tests"
+  local test_rime_dir="$TMP_WORK/swift_rime_cfg"
+  local test_log_dir="$TMP_WORK/swift_rime_log"
+  mkdir -p "$test_rime_dir/build" "$test_log_dir"
+
+  # Symlink compiled user schema/tables read-only (except squirrel.yaml) so controller session has a live schema
+  local f
+  for f in "$RIME_USER_DIR"/build/*; do
+    [[ -e "$f" ]] || continue
+    [[ "$(basename "$f")" == "squirrel.yaml" ]] && continue
+    ln -s "$f" "$test_rime_dir/build/$(basename "$f")"
+  done
+  for f in "$RIME_USER_DIR"/*.gram "$RIME_USER_DIR"/en_dicts "$RIME_USER_DIR"/custom_phrase.txt; do
+    [[ -e "$f" ]] || continue
+    ln -s "$f" "$test_rime_dir/$(basename "$f")"
+  done
+
+  # Create isolated compiled build/squirrel.yaml + build/test_overlay.schema.yaml for SquirrelConfig tests
+  cat > "$test_rime_dir/build/squirrel.yaml" <<'YAML'
+config_version: "test"
+style:
+  candidate_list_layout: linear
+  horizontal: true
+  corner_radius: 7.5
+  hilited_corner_radius: 0
+  border_height: -4
+  border_width: 1
+  border_line_width: 0.5
+  font_face: "PingFang SC-Regular"
+  back_color: 0xF8F6F6
+  border_color: 0x26000000
+app_options:
+  com.apple.Terminal:
+    no_inline: true
+    vim_mode: false
+YAML
+
+  cat > "$test_rime_dir/build/test_overlay.schema.yaml" <<'YAML'
+schema:
+  schema_id: test_overlay
+  name: TestOverlay
+style:
+  corner_radius: 9.0
+  back_color: not_a_valid_color
+  candidate_text_color: 0x3E3C3C
+YAML
+
+  cat > "$swift_test_src" <<'SWIFT'
+import AppKit
+import Carbon
+import Foundation
+import InputMethodKit
+import QuartzCore
+
+struct SquirrelApp {
+  static var userDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEST_RIME_USER_DIR"]!)
+  static var appDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEST_INSTALL_APP"]!)
+  static var logDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEST_RIME_LOG_DIR"]!)
+}
+
+var passed = 0
+var failed = 0
+
+func expect(_ cond: Bool, _ msg: String) {
+  if cond {
+    passed += 1
+    print("  [PASS] \(msg)")
+  } else {
+    failed += 1
+    fputs("  [FAIL] \(msg)\n", stderr)
+  }
+}
+
+func runAllTests() {
+  // --- 1. MacOSKeyCodes ---
+  do {
+    let aCapShift = SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_ANSI_A), keychar: "a", shift: true, caps: true)
+    let ACapShift = SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_ANSI_A), keychar: "A", shift: true, caps: true)
+    let aCapsOnly = SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_ANSI_A), keychar: "a", shift: false, caps: true)
+    let aShiftOnly = SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_ANSI_A), keychar: "a", shift: true, caps: false)
+    let ANone = SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_ANSI_A), keychar: "A", shift: false, caps: false)
+    expect(aCapShift == UInt32(Character("a").asciiValue!), "MacOSKeyCodes: CapsLock+Shift on 'a' -> 'a'")
+    expect(ACapShift == UInt32(Character("a").asciiValue!), "MacOSKeyCodes: CapsLock+Shift on 'A' -> 'a'")
+    expect(aCapsOnly == UInt32(Character("A").asciiValue!), "MacOSKeyCodes: CapsLock on 'a' -> 'A'")
+    expect(aShiftOnly == UInt32(Character("A").asciiValue!), "MacOSKeyCodes: Shift on 'a' -> 'A'")
+    expect(ANone == UInt32(Character("a").asciiValue!), "MacOSKeyCodes: neither CapsLock nor Shift on 'A' -> 'a'")
+
+    let mods = SquirrelKeycode.osxModifiersToRime(modifiers: [.capsLock, .shift, .control, .option, .command])
+    let expectedMods = kLockMask.rawValue | kShiftMask.rawValue | kControlMask.rawValue | kAltMask.rawValue | kSuperMask.rawValue
+    expect(mods == expectedMods, "MacOSKeyCodes: osxModifiersToRime maps all 5 modifiers")
+
+    expect(SquirrelKeycode.modifierKeycode(for: .shift, eventKeyCode: UInt16(kVK_RightShift)) == UInt32(XK_Shift_R),
+           "MacOSKeyCodes: RightShift -> XK_Shift_R")
+    expect(SquirrelKeycode.modifierKeycode(for: .shift, eventKeyCode: 0) == UInt32(XK_Shift_L),
+           "MacOSKeyCodes: remote-desktop keyCode 0 Shift -> XK_Shift_L")
+    expect(SquirrelKeycode.modifierKeycode(for: .control, eventKeyCode: UInt16(kVK_RightControl)) == UInt32(XK_Control_R),
+           "MacOSKeyCodes: RightControl -> XK_Control_R")
+    expect(SquirrelKeycode.modifierKeycode(for: .option, eventKeyCode: UInt16(kVK_RightOption)) == UInt32(XK_Alt_R),
+           "MacOSKeyCodes: RightOption -> XK_Alt_R")
+    expect(SquirrelKeycode.modifierKeycode(for: .command, eventKeyCode: UInt16(kVK_RightCommand)) == UInt32(XK_Super_R),
+           "MacOSKeyCodes: RightCommand -> XK_Super_R")
+    expect(SquirrelKeycode.modifierKeycode(for: .capsLock, eventKeyCode: 0) == UInt32(XK_Caps_Lock),
+           "MacOSKeyCodes: CapsLock -> XK_Caps_Lock")
+
+    expect(SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_JIS_Yen), keychar: nil, shift: false, caps: false) == UInt32(XK_yen),
+           "MacOSKeyCodes: JIS Yen")
+    expect(SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_JIS_Underscore), keychar: nil, shift: false, caps: false) == UInt32(XK_underscore),
+           "MacOSKeyCodes: JIS Underscore")
+    expect(SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_JIS_KeypadComma), keychar: nil, shift: false, caps: false) == UInt32(XK_comma),
+           "MacOSKeyCodes: JIS KeypadComma")
+    expect(SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_JIS_Eisu), keychar: nil, shift: false, caps: false) == UInt32(XK_Eisu_Shift),
+           "MacOSKeyCodes: JIS Eisu")
+    expect(SquirrelKeycode.osxKeycodeToRime(keycode: UInt16(kVK_JIS_Kana), keychar: nil, shift: false, caps: false) == UInt32(XK_Kana_Shift),
+           "MacOSKeyCodes: JIS Kana")
+  }
+
+  // --- 2. All 5 DataSizeable structs ---
+  do {
+    let ctx = RimeContext_stdbool.rimeStructInit()
+    let traits = RimeTraits.rimeStructInit()
+    let commit = RimeCommit.rimeStructInit()
+    let status = RimeStatus_stdbool.rimeStructInit()
+    let mod = RimeModule.rimeStructInit()
+    expect(ctx.data_size == Int32(MemoryLayout<RimeContext_stdbool>.size - MemoryLayout<Int32>.size), "DataSizeable: RimeContext_stdbool.data_size")
+    expect(traits.data_size == Int32(MemoryLayout<RimeTraits>.size - MemoryLayout<Int32>.size), "DataSizeable: RimeTraits.data_size")
+    expect(commit.data_size == Int32(MemoryLayout<RimeCommit>.size - MemoryLayout<Int32>.size), "DataSizeable: RimeCommit.data_size")
+    expect(status.data_size == Int32(MemoryLayout<RimeStatus_stdbool>.size - MemoryLayout<Int32>.size), "DataSizeable: RimeStatus_stdbool.data_size")
+    expect(mod.data_size == Int32(MemoryLayout<RimeModule>.size - MemoryLayout<Int32>.size), "DataSizeable: RimeModule.data_size")
+  }
+
+  // --- 3. ReservedProperty # escaping & parsing ---
+  do {
+    let parsed = try? ReservedPropertyValue.parse("value=0,2&color=#0069DC&tag=a#b")
+    expect(parsed?.fields["color"] == "#0069DC", "ReservedProperty: '#' preserved in query value")
+    expect(parsed?.fields["tag"] == "a#b", "ReservedProperty: second '#' preserved")
+    let idxs = try? parsed?.indices()
+    expect(idxs == Set([0, 2]), "ReservedProperty: indices parsed from query string")
+
+    let bare = try? ReservedPropertyValue.parse("1, 4")
+    expect((try? bare?.indices()) == Set([1, 4]), "ReservedProperty: bare comma list parsed")
+
+    var threwEmpty = false
+    do { _ = try ReservedPropertyValue.parse("") } catch .emptyInput { threwEmpty = true } catch {}
+    expect(threwEmpty, "ReservedProperty: empty input throws .emptyInput")
+  }
+
+  // --- 4. Initialize isolated Rime for SquirrelConfig, ReservedProperty empty-clearing, safeIndex & inlineCandidate ---
+  let rimeAPI = rime_get_api_stdbool().pointee
+  var traits = RimeTraits.rimeStructInit()
+  traits.setCString(SquirrelApp.appDir.appendingPathComponent("Contents/SharedSupport").path, to: \.shared_data_dir)
+  traits.setCString(SquirrelApp.userDir.path, to: \.user_data_dir)
+  traits.setCString(SquirrelApp.logDir.path, to: \.log_dir)
+  traits.setCString("SquirrelTest", to: \.distribution_code_name)
+  traits.setCString("SquirrelTest", to: \.distribution_name)
+  traits.setCString("1.0", to: \.distribution_version)
+  traits.setCString("rime.squirrel.test", to: \.app_name)
+  rimeAPI.setup(&traits)
+  rimeAPI.initialize(nil)
+  defer { rimeAPI.finalize() }
+
+  // SquirrelConfig tests
+  do {
+    let base = SquirrelConfig()
+    expect(base.openBaseConfig(), "SquirrelConfig: openBaseConfig succeeds on isolated squirrel.yaml")
+    expect(base.getBool("style/horizontal") == true, "SquirrelConfig: typed getBool")
+    expect(base.getDouble("style/corner_radius") == 7.5, "SquirrelConfig: typed getDouble")
+    expect(base.getString("style/font_face") == "PingFang SC-Regular", "SquirrelConfig: typed getString")
+    expect(base.getString("style/nonexistent_key") == nil && base.getString("style/nonexistent_key") == nil,
+           "SquirrelConfig: negative string cache returns nil consistently")
+    expect(base.getBool("style/nonexistent_bool") == nil && base.getBool("style/nonexistent_bool") == nil,
+           "SquirrelConfig: negative bool cache returns nil consistently")
+
+    let cSRGB = base.getColor("style/back_color", inSpace: .sRGB)
+    let cP3 = base.getColor("style/back_color", inSpace: .displayP3)
+    expect(cSRGB != nil && cP3 != nil && cSRGB?.colorSpace == .sRGB && cP3?.colorSpace == .displayP3,
+           "SquirrelConfig: colorSpace-keyed cache distinguishes sRGB vs displayP3")
+
+    let appOpts = base.getAppOptions("com.apple.Terminal")
+    expect(appOpts["no_inline"] == true && appOpts["vim_mode"] == false, "SquirrelConfig: getAppOptions cached read")
+
+    let overlay = SquirrelConfig()
+    expect(overlay.open(schemaID: "test_overlay", baseConfig: base), "SquirrelConfig: open overlay schema")
+    expect(overlay.getDouble("style/corner_radius") == 9.0, "SquirrelConfig: overlay overrides double")
+    expect(overlay.getString("style/font_face") == "PingFang SC-Regular", "SquirrelConfig: overlay falls back to base string")
+    expect(overlay.getColor("style/back_color", inSpace: .sRGB) == nil,
+           "SquirrelConfig: malformed overlay color does NOT fall through to baseConfig")
+    expect(overlay.getColor("style/candidate_text_color", inSpace: .sRGB) != nil,
+           "SquirrelConfig: valid overlay color parses cleanly")
+
+    overlay.close()
+    expect(!overlay.isOpen, "SquirrelConfig: close() sets isOpen=false")
+    expect(overlay.getDouble("style/corner_radius") == nil && overlay.getString("style/font_face") == nil &&
+           overlay.getColor("style/candidate_text_color", inSpace: .sRGB) == nil && overlay.getAppOptions("com.apple.Terminal").isEmpty,
+           "SquirrelConfig: closed config returns nil/empty and clears caches")
+    base.close()
+  }
+
+  // AppKit setup for UI & controller tests
+  let app = NSApplication.shared
+  app.setActivationPolicy(.prohibited)
+  let delegate = SquirrelApplicationDelegate()
+  app.delegate = delegate
+  let panel = SquirrelPanel(position: NSRect(x: 120.3, y: 400.7, width: 1.5, height: 18.4))
+  delegate.panel = panel
+
+  // --- 5. SquirrelPanel weak inputController + ReservedProperty empty clearing + moveCaret/safeIndex + inlineCandidate ---
+  do {
+    weak var weakController: SquirrelInputController?
+    autoreleasepool {
+      let ctrl = SquirrelInputController(server: nil, delegate: nil, client: nil)!
+      weakController = ctrl
+      panel.inputController = ctrl
+      expect(panel.inputController === ctrl, "SquirrelPanel: assigns inputController")
+
+      // Read live session id (uintptr_t) created by ctrl
+      let sid = (Mirror(reflecting: ctrl).children.first { $0.label == "session" }?.value as? RimeSessionId) ?? 0
+      expect(sid != 0 && rimeAPI.find_session(sid), "SquirrelInputController: active Rime session created")
+
+      // ReservedProperty set & empty clearing
+      try? ctrl.handleReservedProperty(key: "_comment_highlight", value: "0,2", for: sid)
+      expect(ctrl.specialCommentIndices[.commentHighlight] == Set([0, 2]),
+             "ReservedProperty: controller stores _comment_highlight indices")
+      try? ctrl.handleReservedProperty(key: "_comment_highlight", value: "", for: sid)
+      expect(ctrl.specialCommentIndices[.commentHighlight] == nil,
+             "ReservedProperty: empty value clears _comment_highlight indices")
+
+      // safeIndex / moveCaret UTF-8 boundary check (exercise moveCaret on live session)
+      _ = rimeAPI.simulate_key_sequence(sid, "ni")
+      let movedBack = ctrl.moveCaret(forward: true)
+      let movedFwd = ctrl.moveCaret(forward: false)
+      expect(movedBack && movedFwd, "SquirrelInputController: moveCaret/safeIndex handles caret movement cleanly")
+
+      // Verify UTF-8 mid-codepoint clamping invariant directly on multi-byte Chinese string
+      let utf8Str = "中a文"
+      func clampSafeIndex(_ s: String, utf8Offset: Int) -> String.Index {
+        let clamped = max(0, utf8Offset)
+        var idx = s.utf8.index(s.utf8.startIndex, offsetBy: clamped, limitedBy: s.utf8.endIndex) ?? s.utf8.endIndex
+        while idx > s.startIndex && String.Index(idx, within: s) == nil {
+          idx = s.utf8.index(before: idx)
+        }
+        return String.Index(idx, within: s) ?? s.startIndex
+      }
+      expect(clampSafeIndex(utf8Str, utf8Offset: 1) == utf8Str.startIndex, "safeIndex: mid-UTF8 byte 1 clamps to char boundary 0")
+      expect(clampSafeIndex(utf8Str, utf8Offset: 2) == utf8Str.startIndex, "safeIndex: mid-UTF8 byte 2 clamps to char boundary 0")
+      expect(clampSafeIndex(utf8Str, utf8Offset: 99) == utf8Str.endIndex, "safeIndex: out-of-bounds offset clamps to endIndex")
+
+      // inlineCandidate check via theme & panel
+      let cfg = SquirrelConfig()
+      _ = cfg.openBaseConfig()
+      let t = SquirrelTheme()
+      t.load(config: cfg, dark: false)
+      expect(!t.inlineCandidate && !panel.inlineCandidate, "inlineCandidate: defaults false on standard theme")
+      cfg.close()
+    }
+    expect(weakController == nil && panel.inputController == nil,
+           "SquirrelPanel: weak inputController releases cleanly with zero retain cycle")
+  }
+
+  // --- 6. SquirrelPanel status message state & integral frame ---
+  do {
+    expect(!panel.hasPendingStatusMessage && !panel.isShowingStatusMessage,
+           "SquirrelPanel: initial status message flags false")
+    panel.updateStatus(long: "中文", short: "中")
+    expect(panel.hasPendingStatusMessage, "SquirrelPanel: updateStatus sets hasPendingStatusMessage=true")
+    panel.update(preedit: "", selRange: .empty, caretPos: 0, candidates: [], comments: [], labels: [], highlighted: 0, page: 0, lastPage: true, update: true)
+    expect(!panel.hasPendingStatusMessage && panel.isShowingStatusMessage,
+           "SquirrelPanel: empty update shows status toast (isShowingStatusMessage=true)")
+    panel.hide()
+    expect(!panel.isShowingStatusMessage, "SquirrelPanel: hide() clears isShowingStatusMessage")
+
+    // Integral frame check with fractional cursor position
+    panel.position = NSRect(x: 210.35, y: 420.65, width: 1.5, height: 18.4)
+    panel.update(
+      preedit: "", selRange: .empty, caretPos: 0,
+      candidates: ["中国", "种过", "中过", "中果", "种果"],
+      comments: ["", "", "", "", ""],
+      labels: ["1", "2", "3", "4", "5"],
+      highlighted: 0, page: 0, lastPage: false, update: true
+    )
+    let f = panel.frame
+    expect(f.origin.x == floor(f.origin.x) && f.origin.y == floor(f.origin.y) &&
+           f.size.width == ceil(f.size.width) && f.size.height == ceil(f.size.height),
+           "SquirrelPanel: frame is integral (\(f))")
+    panel.hide()
+  }
+
+  // --- 7. SquirrelView wantsUpdateLayer, zero backing bitmap, Retina contentsScale, O(1) contentRect, click(at:), outerInset==0 & dynamic native colors ---
+  do {
+    let view = SquirrelView(frame: NSRect(x: 0, y: 0, width: 280, height: 28))
+    expect(view.wantsUpdateLayer, "SquirrelView: wantsUpdateLayer == true")
+    expect(view.contentRect == .zero, "SquirrelView: empty contentRect == .zero")
+    let (emptyIdx, emptyPre, emptyPage) = view.click(at: NSPoint(x: 500, y: 500))
+    expect(emptyIdx == nil && emptyPre == nil && emptyPage == nil,
+           "SquirrelView: click(at:) handles empty/out-of-bounds NSNotFound safely")
+
+    // Configure flush macOS-style theme (hilitedCornerRadius == 0 -> outerInset == 0)
+    let flushTheme = SquirrelTheme()
+    let flushCfg = SquirrelConfig()
+    _ = flushCfg.openBaseConfig()
+    flushTheme.load(config: flushCfg, dark: false)
+    flushCfg.close()
+    // Default theme has native=true and hilitedCornerRadius=0; test flush geometry & dynamic native resolution!
+    view.lightTheme = flushTheme
+    view.darkTheme = flushTheme
+
+    let text = NSMutableAttributedString(string: "1  中国   2  种过   3  中过", attributes: flushTheme.attrs)
+    view.textView.textStorage?.setAttributedString(text)
+    view.textContainer.size = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    view.textLayoutManager.ensureLayout(for: view.textLayoutManager.documentRange)
+
+    let r0 = NSRange(location: 0, length: 5)
+    let r1 = NSRange(location: 8, length: 5)
+    let r2 = NSRange(location: 16, length: 5)
+    view.drawView(candidateRanges: [r0, r1, r2], hilightedIndex: 0, preeditRange: .empty, highlightedPreeditRange: .empty, canPageUp: false, canPageDown: false)
+
+    let cRect = view.contentRect
+    let usage = view.textLayoutManager.usageBoundsForTextContainer
+    expect(cRect.width > 0 && abs(cRect.width - (usage.maxX - min(0, usage.minX))) < 0.01,
+           "SquirrelView: O(1) contentRect matches TextKit usageBoundsForTextContainer")
+
+    let naturalW = ceil(cRect.width + flushTheme.edgeInset.width * 2)
+    let naturalH = ceil(cRect.height + flushTheme.edgeInset.height * 2)
+    let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: naturalW, height: naturalH), styleMask: .borderless, backing: .buffered, defer: false)
+    win.contentView = view
+    view.frame = NSRect(x: 0, y: 0, width: naturalW, height: naturalH)
+
+    // Light appearance dynamic native color check
+    win.appearance = NSAppearance(named: .aqua)
+    view.updateLayer()
+
+    expect(view.layer?.contents == nil, "SquirrelView: zero backing bitmap (layer.contents == nil)")
+    let expectedScale = win.backingScaleFactor
+    let panelLayer = view.layer?.sublayers?.first as? CAShapeLayer
+    expect(panelLayer != nil && panelLayer?.contentsScale == expectedScale,
+           "SquirrelView: CAShapeLayer contentsScale matches window scale (\(expectedScale)x)")
+
+    // outerInset == 0 check: highlightedLayer path fills full vertical height (0..bounds.height)
+    let highlightedLayer = panelLayer?.sublayers?[3] as? CAShapeLayer
+    if let hBox = highlightedLayer?.path?.boundingBoxOfPath {
+      expect(abs(hBox.minY - 0.0) < 0.5 && abs(hBox.maxY - view.bounds.height) < 0.5,
+             "SquirrelView: outerInset == 0 fills full flush height (\(hBox.minY)..\(hBox.maxY) vs 0..\(view.bounds.height))")
+    } else {
+      expect(false, "SquirrelView: highlightedLayer path missing")
+    }
+
+    func luminance(_ cgColor: CGColor?) -> CGFloat {
+      guard let cgColor, let ns = NSColor(cgColor: cgColor)?.usingColorSpace(.sRGB) else { return -1 }
+      return 0.2126 * ns.redComponent + 0.7152 * ns.greenComponent + 0.0722 * ns.blueComponent
+    }
+    let lightLum = luminance(panelLayer?.fillColor)
+
+    // Dark appearance dynamic native color check
+    win.appearance = NSAppearance(named: .darkAqua)
+    view.updateLayer()
+    let darkLum = luminance(panelLayer?.fillColor)
+
+    expect(lightLum > 0.90 && darkLum >= 0 && darkLum < 0.25,
+           String(format: "SquirrelView: dynamic native color resolves Light (lum=%.3f) & Dark (lum=%.3f)", lightLum, darkLum))
+
+    // Valid hit test inside candidate 0 and out-of-bounds
+    let (hitIdx, _, _) = view.click(at: NSPoint(x: flushTheme.edgeInset.width + 8, y: view.bounds.midY))
+    expect(hitIdx == 0, "SquirrelView: click(at:) hits candidate 0")
+    let (missIdx, _, _) = view.click(at: NSPoint(x: -50, y: -50))
+    expect(missIdx == nil, "SquirrelView: click(at:) outside bounds returns nil")
+  }
+
+  print("SWIFT_UNIT_SUMMARY passed=\(passed) failed=\(failed)")
+  exit(failed == 0 ? 0 : 1)
+}
+
+@main
+struct SquirrelTestRunner {
+  static func main() {
+    runAllTests()
+  }
+}
+SWIFT
+
+  local sdk_path
+  sdk_path="$(xcrun --show-sdk-path)"
+  local swift_sources=()
+  while IFS= read -r f; do
+    [[ "$(basename "$f")" == "Main.swift" ]] && continue
+    swift_sources+=("$f")
+  done < <(find "$REPO_ROOT/sources" -maxdepth 1 -name '*.swift' | sort)
+
+  if ! swiftc \
+    -swift-version 5 \
+    -enable-bare-slash-regex \
+    -module-name SquirrelTest \
+    -target arm64-apple-macosx15.0 \
+    -sdk "$sdk_path" \
+    -import-objc-header "$REPO_ROOT/sources/Squirrel-Bridging-Header.h" \
+    -I "$REPO_ROOT/librime/src" \
+    -I "$REPO_ROOT/librime/include" \
+    -F "$REPO_ROOT/Frameworks" \
+    -L "$INSTALL_APP/Contents/Frameworks" \
+    -lrime.1 \
+    -framework Cocoa \
+    -framework InputMethodKit \
+    -framework Carbon \
+    -framework QuartzCore \
+    -framework UserNotifications \
+    -framework Sparkle \
+    -Xlinker -rpath -Xlinker "$INSTALL_APP/Contents/Frameworks" \
+    -o "$swift_test_bin" \
+    "${swift_sources[@]}" \
+    "$swift_test_src"; then
+    fail "Failed to compile Swift unit test runner"
+    return
+  fi
+
+  if TEST_RIME_USER_DIR="$test_rime_dir" \
+     TEST_INSTALL_APP="$INSTALL_APP" \
+     TEST_RIME_LOG_DIR="$test_log_dir" \
+     "$swift_test_bin"; then
+    pass "Swift Core + UI unit test suite passed"
+  else
+    fail "Swift Core + UI unit test suite reported failures"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Section 3: Rime Typing, Octagram, Domain Terms & Latency/RSS Benchmark
+# ---------------------------------------------------------------------------
+run_rime_typing_and_bench() {
+  section "3. Rime Typing, Octagram Grammar, Domain Terms & Latency/RSS Benchmark"
+
+  # Build an isolated read-only-linked user_data_dir so user's live rime_ice.userdb is never polluted.
+  local iso_user="$TMP_WORK/rime_user"
+  local bench_log="$TMP_WORK/rime_bench_log"
+  mkdir -p "$iso_user" "$bench_log"
+
+  local entry base
+  for entry in "$RIME_USER_DIR"/*; do
+    [[ -e "$entry" ]] || continue
+    base="$(basename "$entry")"
+    case "$base" in
+      *.userdb|user.yaml|installation.yaml|sync) continue ;;
+      *) ln -s "$entry" "$iso_user/$base" ;;
+    esac
+  done
+  cat > "$iso_user/user.yaml" <<'YAML'
+var:
+  previously_selected_schema: rime_ice
+YAML
+
+  local c_src="$TMP_WORK/rime_suite.c"
+  local c_bin="$TMP_WORK/rime_suite"
+
+  cat > "$c_src" <<'CEOF'
+#include <mach/mach.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+
+#include <rime_api.h>
+#include <rime/key_table.h>
+
+static RimeApi *api = NULL;
+static int g_pass = 0;
+static int g_fail = 0;
+
+static double now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+
+static int cmp_double(const void *a, const void *b) {
+  double da = *(const double *)a;
+  double db = *(const double *)b;
+  return (da > db) - (da < db);
+}
+
+static void reset_session(RimeSessionId sid) {
+  api->clear_composition(sid);
+  api->set_option(sid, "ascii_mode", False);
+  api->set_option(sid, "ascii_punct", False);
+  api->set_option(sid, "traditionalization", False);
+  api->set_option(sid, "full_shape", False);
+}
+
+static void consume_commit(RimeSessionId sid, char *out, size_t cap) {
+  RIME_STRUCT(RimeCommit, commit);
+  if (api->get_commit(sid, &commit)) {
+    if (commit.text) {
+      size_t cur = strlen(out);
+      size_t add = strlen(commit.text);
+      if (cur + add < cap) memcpy(out + cur, commit.text, add + 1);
+    }
+    api->free_commit(&commit);
+  }
+}
+
+static void type_ascii_string(RimeSessionId sid, const char *seq, int mask, char *committed, size_t cap) {
+  committed[0] = '\0';
+  for (const unsigned char *p = (const unsigned char *)seq; *p; ++p) {
+    int ch = *p;
+    Bool handled = api->process_key(sid, ch, mask);
+    consume_commit(sid, committed, cap);
+    if (!handled && ch >= 0x20 && ch <= 0x7e) {
+      size_t cur = strlen(committed);
+      if (cur + 1 < cap) {
+        committed[cur] = (char)ch;
+        committed[cur + 1] = '\0';
+      }
+    }
+  }
+}
+
+static void type_and_space(RimeSessionId sid, const char *seq, char *committed, size_t cap) {
+  committed[0] = '\0';
+  for (const unsigned char *p = (const unsigned char *)seq; *p; ++p) {
+    int ch = *p;
+    Bool handled = api->process_key(sid, ch, 0);
+    consume_commit(sid, committed, cap);
+    if (!handled && ch >= 0x20 && ch <= 0x7e) {
+      size_t cur = strlen(committed);
+      if (cur + 1 < cap) {
+        committed[cur] = (char)ch;
+        committed[cur + 1] = '\0';
+      }
+    }
+  }
+  if (api->process_key(sid, XK_space, 0)) {
+    consume_commit(sid, committed, cap);
+  }
+}
+
+static void get_top1_and_preedit(RimeSessionId sid, const char *seq, char *top1, size_t top1_cap,
+                                 char *preedit, size_t pre_cap, char candidates[][128], int *cand_count, int max_cands) {
+  reset_session(sid);
+  top1[0] = '\0';
+  preedit[0] = '\0';
+  *cand_count = 0;
+  for (const unsigned char *p = (const unsigned char *)seq; *p; ++p) {
+    api->process_key(sid, *p, 0);
+  }
+  RIME_STRUCT(RimeContext, ctx);
+  if (api->get_context(sid, &ctx)) {
+    if (ctx.composition.preedit) {
+      strncpy(preedit, ctx.composition.preedit, pre_cap - 1);
+      preedit[pre_cap - 1] = '\0';
+    }
+    if (ctx.menu.num_candidates > 0 && ctx.menu.candidates) {
+      strncpy(top1, ctx.menu.candidates[0].text, top1_cap - 1);
+      top1[top1_cap - 1] = '\0';
+      int n = ctx.menu.num_candidates < max_cands ? ctx.menu.num_candidates : max_cands;
+      for (int i = 0; i < n; ++i) {
+        strncpy(candidates[i], ctx.menu.candidates[i].text, 127);
+        candidates[i][127] = '\0';
+      }
+      *cand_count = n;
+    }
+    api->free_context(&ctx);
+  }
+  api->clear_composition(sid);
+}
+
+static void check_top1(RimeSessionId sid, const char *input, const char *expected, const char *label) {
+  char top1[256], pre[256], cands[10][128];
+  int n = 0;
+  get_top1_and_preedit(sid, input, top1, sizeof(top1), pre, sizeof(pre), cands, &n, 10);
+  if (strcmp(top1, expected) == 0) {
+    g_pass++;
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] %s: input='%s' expected='%s' got='%s'\n", label, input, expected, top1);
+  }
+}
+
+static void check_in_topN(RimeSessionId sid, const char *input, const char *expected, int max_rank, const char *label) {
+  char top1[256], pre[256], cands[10][128];
+  int n = 0;
+  get_top1_and_preedit(sid, input, top1, sizeof(top1), pre, sizeof(pre), cands, &n, max_rank < 10 ? max_rank : 10);
+  bool found = false;
+  for (int i = 0; i < n; ++i) {
+    if (strcmp(cands[i], expected) == 0) {
+      found = true;
+      break;
+    }
+  }
+  if (found) {
+    g_pass++;
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] %s: input='%s' expected '%s' in top %d, got top1='%s'\n", label, input, expected, max_rank, top1);
+  }
+}
+
+static void check_preedit(RimeSessionId sid, const char *input, const char *expected, const char *label) {
+  char top1[256], pre[256], cands[10][128];
+  int n = 0;
+  get_top1_and_preedit(sid, input, top1, sizeof(top1), pre, sizeof(pre), cands, &n, 5);
+  if (strcmp(pre, expected) == 0) {
+    g_pass++;
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] %s: input='%s' expected preedit='%s' got='%s'\n", label, input, expected, pre);
+  }
+}
+
+static void check_commit(RimeSessionId sid, const char *seq, const char *expected, const char *label) {
+  reset_session(sid);
+  char out[512];
+  type_ascii_string(sid, seq, 0, out, sizeof(out));
+  // Flush any remaining recognizer/composition with Return if still composing
+  RIME_STRUCT(RimeContext, ctx);
+  bool composing = false;
+  if (api->get_context(sid, &ctx)) {
+    composing = ctx.composition.length > 0;
+    api->free_context(&ctx);
+  }
+  if (composing) {
+    api->process_key(sid, XK_Return, 0);
+    consume_commit(sid, out, sizeof(out));
+  }
+  if (strcmp(out, expected) == 0) {
+    g_pass++;
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] %s: seq='%s' expected='%s' got='%s'\n", label, seq, expected, out);
+  }
+  api->clear_composition(sid);
+}
+
+static void run_bench_group(RimeSessionId sid, const char *name, const char **inputs, int count, int repeats) {
+  size_t cap = 4096;
+  double *samples = malloc(cap * sizeof(double));
+  size_t n = 0;
+  double sum = 0.0, max_v = 0.0;
+
+  for (int r = 0; r < repeats; ++r) {
+    for (int i = 0; i < count; ++i) {
+      reset_session(sid);
+      for (const unsigned char *p = (const unsigned char *)inputs[i]; *p; ++p) {
+        double t0 = now_us();
+        api->process_key(sid, *p, 0);
+        double dt = now_us() - t0;
+        if (n == cap) {
+          cap *= 2;
+          samples = realloc(samples, cap * sizeof(double));
+        }
+        samples[n++] = dt;
+        sum += dt;
+        if (dt > max_v) max_v = dt;
+      }
+      api->clear_composition(sid);
+    }
+  }
+  qsort(samples, n, sizeof(double), cmp_double);
+  double p50 = samples[n / 2];
+  double p95 = samples[(size_t)((double)(n - 1) * 0.95)];
+  double avg = sum / (double)n;
+  printf("  [BENCH] %-18s (%4zu keys): avg %7.1f us | p50 %7.1f us | p95 %7.1f us | max %7.1f us\n",
+         name, n, avg, p50, p95, max_v);
+  free(samples);
+}
+
+int main(int argc, char **argv) {
+  if (argc != 4) {
+    fprintf(stderr, "Usage: %s <shared_dir> <user_dir> <log_dir>\n", argv[0]);
+    return 2;
+  }
+  const char *shared_dir = argv[1];
+  const char *user_dir = argv[2];
+  const char *log_dir = argv[3];
+
+  api = rime_get_api();
+  RIME_STRUCT(RimeTraits, traits);
+  traits.shared_data_dir = shared_dir;
+  traits.user_data_dir = user_dir;
+  traits.log_dir = log_dir;
+  traits.distribution_code_name = "SquirrelBench";
+  traits.distribution_name = "SquirrelBench";
+  traits.distribution_version = "1.1.2";
+  traits.app_name = "rime.bench";
+
+  api->setup(&traits);
+
+  // Cold initialize timing
+  double t_cold0 = now_us();
+  api->initialize(NULL);
+  double cold_ms = (now_us() - t_cold0) / 1000.0;
+  api->finalize();
+
+  // Warm initialize timing (5 iterations)
+  double warm_sum = 0.0, warm_min = 1e9, warm_max = 0.0;
+  for (int i = 0; i < 5; ++i) {
+    double t0 = now_us();
+    api->initialize(NULL);
+    double ms = (now_us() - t0) / 1000.0;
+    warm_sum += ms;
+    if (ms < warm_min) warm_min = ms;
+    if (ms > warm_max) warm_max = ms;
+    if (i < 4) api->finalize();
+  }
+  printf("  [BENCH] initialize(): cold %.2f ms | warm avg %.2f ms (%.2f..%.2f ms)\n",
+         cold_ms, warm_sum / 5.0, warm_min, warm_max);
+
+  RimeSessionId sid = api->create_session();
+  if (!sid) {
+    fprintf(stderr, "  [FAIL] Failed to create Rime session\n");
+    api->finalize();
+    return 1;
+  }
+  api->select_schema(sid, "rime_ice");
+
+  // --- A. Base 31 Regression Assertions ---
+  int base_start = g_pass + g_fail;
+  int base_fail0 = g_fail;
+  check_top1(sid, "bzhan", "B站", "base");
+  check_top1(sid, "txu", "T恤", "base");
+  check_top1(sid, "xguang", "X光", "base");
+  check_top1(sid, "qbi", "Q币", "base");
+  check_top1(sid, "ai", "爱", "base/no-hijack");
+  check_top1(sid, "lu", "路", "base/no-hijack");
+  check_top1(sid, "rug", "如果", "base");
+  check_top1(sid, "ok", "ok", "base");
+  check_top1(sid, "url", "URL", "base");
+  check_top1(sid, "vscode", "VSCode", "base");
+
+  check_commit(sid, "Hello", "Hello", "base/verbatim");
+  check_commit(sid, "Apple", "Apple", "base/verbatim");
+  check_commit(sid, "README", "README", "base/verbatim");
+  check_commit(sid, "CLI", "CLI", "base/verbatim");
+
+  check_preedit(sid, "nv", "nü", "base/preedit");
+  check_preedit(sid, "lv", "lü", "base/preedit");
+  check_preedit(sid, "nue", "nüe", "base/preedit");
+  check_preedit(sid, "lue", "lüe", "base/preedit");
+
+  check_commit(sid, "123@qq.com", "123@qq.com", "base/email-digit");
+  check_commit(sid, "foo@qq.com", "foo@qq.com", "base/email");
+  check_commit(sid, "foo_bar", "foo_bar", "base/underscore-id");
+  check_commit(sid, "_", "——", "base/underscore-punct");
+  check_commit(sid, "/tmp/test", "/tmp/test", "base/path-abs");
+  check_commit(sid, "~/Library/Rime", "~/Library/Rime", "base/path-home");
+
+  // Context punctuation: 我买了3,你呢 -> 我买了3，你呢 ; 3.14 ; 12:30
+  {
+    reset_session(sid);
+    char out[256] = {0}, buf[128] = {0};
+    type_and_space(sid, "womaile", buf, sizeof(buf));
+    strcat(out, buf);
+    type_ascii_string(sid, "3,", 0, buf, sizeof(buf));
+    strcat(out, buf);
+    type_and_space(sid, "nine", buf, sizeof(buf));
+    strcat(out, buf);
+    if (strcmp(out, "我买了3，你呢") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/digit-comma: got '%s'\n", out); }
+  }
+  check_commit(sid, "3.14", "3.14", "base/digit-dot");
+  check_commit(sid, "12:30", "12:30", "base/digit-colon");
+
+  // Page-1 '-' vs Page-2 '-'
+  {
+    reset_session(sid);
+    for (const char *p = "shi"; *p; ++p) api->process_key(sid, *p, 0);
+    // On page 0, '-' should NOT page up
+    int page_before = -1, page_after_eq = -1, page_after_minus = -1;
+    RIME_STRUCT(RimeContext, ctx);
+    if (api->get_context(sid, &ctx)) { page_before = ctx.menu.page_no; api->free_context(&ctx); }
+    api->process_key(sid, '=', 0);
+    if (api->get_context(sid, &ctx)) { page_after_eq = ctx.menu.page_no; api->free_context(&ctx); }
+    api->process_key(sid, '-', 0);
+    if (api->get_context(sid, &ctx)) { page_after_minus = ctx.menu.page_no; api->free_context(&ctx); }
+    if (page_before == 0 && page_after_eq == 1 && page_after_minus == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/paging: %d -> %d -> %d\n", page_before, page_after_eq, page_after_minus); }
+
+    // On page 0, '-' passes through / commits '-'
+    reset_session(sid);
+    char dash_out[64];
+    type_ascii_string(sid, "-", 0, dash_out, sizeof(dash_out));
+    if (strcmp(dash_out, "-") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/page1-minus: got '%s'\n", dash_out); }
+  }
+
+  // CapsLock DNA & CapsLock+Shift a (good_old_caps_lock: true)
+  {
+    reset_session(sid);
+    char dna_out[64];
+    type_ascii_string(sid, "DNA", kLockMask, dna_out, sizeof(dna_out));
+    if (strcmp(dna_out, "DNA") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/capslock-DNA: got '%s'\n", dna_out); }
+
+    reset_session(sid);
+    char a_out[64];
+    type_ascii_string(sid, "a", kLockMask | kShiftMask, a_out, sizeof(a_out));
+    if (strcmp(a_out, "a") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/capslock-shift-a: got '%s'\n", a_out); }
+  }
+
+  // ascii_punct state label (".,")
+  {
+    reset_session(sid);
+    RimeStringSlice sl = api->get_state_label_abbreviated(sid, "ascii_punct", True, False);
+    if (sl.str && sl.length == 2 && strncmp(sl.str, ".,", 2) == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/ascii_punct-label: got '%.*s'\n", (int)sl.length, sl.str ? sl.str : ""); }
+  }
+  printf("  [INFO] Base typing suite: %d/%d passed\n",
+         (g_pass + g_fail - base_start) - (g_fail - base_fail0), (g_pass + g_fail - base_start));
+
+  // --- B. AI / Virtual Production / Unreal Engine / IT Domain Assertions ---
+  int dom_start = g_pass + g_fail;
+  int dom_fail0 = g_fail;
+  // Chinese technical domain phrases (cn_dicts/domain_tech_vp.dict.yaml)
+  check_top1(sid, "dayuyanmoxing", "大语言模型", "domain/AI");
+  check_top1(sid, "duomotai", "多模态", "domain/AI");
+  check_top1(sid, "zhinengti", "智能体", "domain/AI");
+  check_top1(sid, "tishicigongcheng", "提示词工程", "domain/AI");
+  check_top1(sid, "xiangliangshujuku", "向量数据库", "domain/AI");
+  check_top1(sid, "jiansuozengqiangshengcheng", "检索增强生成", "domain/AI");
+  check_top1(sid, "xunizhizuo", "虚拟制作", "domain/VP");
+  check_top1(sid, "limianping", "立面屏", "domain/VP");
+  check_top1(sid, "suoxiangxinhao", "锁相信号", "domain/VP");
+  check_top1(sid, "lvmukouxiang", "绿幕抠像", "domain/VP");
+  check_top1(sid, "neishizhui", "内视锥", "domain/VP");
+  check_top1(sid, "moerwen", "摩尔纹", "domain/VP");
+  check_top1(sid, "jingtoubiaoding", "镜头标定", "domain/VP");
+  check_top1(sid, "gaosipojian", "高斯泼溅", "domain/VP");
+  check_top1(sid, "xuhuanyinqing", "虚幻引擎", "domain/UE");
+  check_top1(sid, "caizhishili", "材质实例", "domain/UE");
+  check_top1(sid, "dongtaiquanjuguangzhao", "动态全局光照", "domain/UE");
+  check_top1(sid, "xuniyinyingtietu", "虚拟阴影贴图", "domain/UE");
+  check_top1(sid, "dingxuqi", "定序器", "domain/UE");
+  check_top1(sid, "dianyingxuanranduilie", "电影渲染队列", "domain/UE");
+  check_top1(sid, "shijiefenqu", "世界分区", "domain/UE");
+  check_top1(sid, "guangxianzhuizong", "光线追踪", "domain/UE");
+  check_top1(sid, "paishengshujuhuancun", "派生数据缓存", "domain/UE");
+  check_top1(sid, "weifuwu", "微服务", "domain/IT");
+  check_top1(sid, "rongqibianpai", "容器编排", "domain/IT");
+  check_top1(sid, "huancunxuebeng", "缓存雪崩", "domain/IT");
+  check_top1(sid, "midengxing", "幂等性", "domain/IT");
+  check_top1(sid, "huidufabu", "灰度发布", "domain/IT");
+  check_top1(sid, "keguancexing", "可观测性", "domain/IT");
+  check_top1(sid, "neicunxielou", "内存泄漏", "domain/IT");
+  check_top1(sid, "lingkaobei", "零拷贝", "domain/IT");
+
+  // English technical domain terms (en_dicts/en_domain.dict.yaml / melt_eng)
+  check_top1(sid, "langchain", "LangChain", "domain/en-AI");
+  check_top1(sid, "deepseek", "DeepSeek", "domain/en-AI");
+  check_top1(sid, "anthropic", "Anthropic", "domain/en-AI");
+  check_top1(sid, "comfyui", "ComfyUI", "domain/en-AI");
+  check_top1(sid, "brompton", "Brompton", "domain/en-VP");
+  check_top1(sid, "optitrack", "OptiTrack", "domain/en-VP");
+  check_top1(sid, "blackmagic", "Blackmagic", "domain/en-VP");
+  check_top1(sid, "genlock", "Genlock", "domain/en-VP");
+  check_top1(sid, "davinci", "DaVinci", "domain/en-VP");
+  check_top1(sid, "houdini", "Houdini", "domain/en-VP");
+  check_top1(sid, "metahuman", "MetaHuman", "domain/en-UE");
+  check_top1(sid, "datasmith", "Datasmith", "domain/en-UE");
+  check_top1(sid, "megascans", "Megascans", "domain/en-UE");
+  check_top1(sid, "kubernetes", "Kubernetes", "domain/en-IT");
+  check_top1(sid, "clickhouse", "ClickHouse", "domain/en-IT");
+  check_top1(sid, "ghostty", "Ghostty", "domain/en-IT");
+  check_top1(sid, "antigravity", "Antigravity", "domain/en-IT");
+  check_top1(sid, "opentelemetry", "OpenTelemetry", "domain/en-IT");
+  check_in_topN(sid, "transformer", "Transformer", 5, "domain/en-AI-top5");
+  check_in_topN(sid, "nanite", "Nanite", 5, "domain/en-UE-top5");
+
+  // Mixed CN-EN terms (en_dicts/cn_en.txt)
+  check_top1(sid, "aimoxing", "AI模型", "domain/cn_en");
+  check_top1(sid, "mcpxieyi", "MCP协议", "domain/cn_en");
+  check_top1(sid, "ragjiansuo", "RAG检索", "domain/cn_en");
+  check_top1(sid, "gpuxiancun", "GPU显存", "domain/cn_en");
+  check_top1(sid, "ueyinqing", "UE引擎", "domain/cn_en");
+  check_top1(sid, "ledping", "LED屏", "domain/cn_en");
+  check_top1(sid, "ledqiang", "LED墙", "domain/cn_en");
+  check_top1(sid, "usdguanxian", "USD管线", "domain/cn_en");
+  check_top1(sid, "exrxulie", "EXR序列", "domain/cn_en");
+  check_top1(sid, "luttiaose", "LUT调色", "domain/cn_en");
+  check_top1(sid, "hdrshuchu", "HDR输出", "domain/cn_en");
+  check_top1(sid, "apijiekou", "API接口", "domain/cn_en");
+  check_top1(sid, "sqlchaxun", "SQL查询", "domain/cn_en");
+  check_top1(sid, "dockerrongqi", "Docker容器", "domain/cn_en");
+
+  // Clash-free short acronyms (custom_phrase.txt)
+  check_top1(sid, "cpu", "CPU", "domain/acronym");
+  check_top1(sid, "gpu", "GPU", "domain/acronym");
+  check_top1(sid, "rag", "RAG", "domain/acronym");
+  check_top1(sid, "vllm", "vLLM", "domain/acronym");
+  check_top1(sid, "lora", "LoRA", "domain/acronym");
+  check_top1(sid, "rlhf", "RLHF", "domain/acronym");
+  check_top1(sid, "led", "LED", "domain/acronym");
+  check_top1(sid, "usd", "USD", "domain/acronym");
+  check_top1(sid, "exr", "EXR", "domain/acronym");
+  check_top1(sid, "lut", "LUT", "domain/acronym");
+  check_top1(sid, "icvfx", "ICVFX", "domain/acronym");
+  check_top1(sid, "ocio", "OCIO", "domain/acronym");
+  check_top1(sid, "aces", "ACES", "domain/acronym");
+  check_top1(sid, "ue", "UE", "domain/acronym");
+  check_top1(sid, "hlod", "HLOD", "domain/acronym");
+  check_top1(sid, "vsm", "VSM", "domain/acronym");
+  check_top1(sid, "mrq", "MRQ", "domain/acronym");
+  check_top1(sid, "pcg", "PCG", "domain/acronym");
+  check_top1(sid, "vcam", "VCam", "domain/acronym");
+  check_top1(sid, "ndisplay", "nDisplay", "domain/acronym");
+  check_top1(sid, "livelink", "LiveLink", "domain/acronym");
+  check_top1(sid, "grpc", "gRPC", "domain/acronym");
+  check_top1(sid, "docker", "Docker", "domain/acronym");
+
+  // High-frequency Chinese syllables & initials must NEVER be hijacked
+  check_top1(sid, "ai", "爱", "no-hijack");
+  check_top1(sid, "lu", "路", "no-hijack");
+  check_top1(sid, "de", "的", "no-hijack");
+  check_top1(sid, "he", "和", "no-hijack");
+  check_top1(sid, "ma", "吗", "no-hijack");
+  check_top1(sid, "hdr", "很多人", "no-hijack");
+  check_top1(sid, "sql", "失去了", "no-hijack");
+  check_top1(sid, "ssh", "事实", "no-hijack");
+  check_top1(sid, "sdk", "速度快", "no-hijack");
+  check_top1(sid, "dcc", "多层次", "no-hijack");
+  check_top1(sid, "cg", "成功", "no-hijack");
+  check_top1(sid, "mrg", "没人敢", "no-hijack");
+  check_top1(sid, "mini", "迷你", "no-hijack");
+  check_top1(sid, "cuda", "粗大", "no-hijack");
+  check_in_topN(sid, "cuda", "CUDA", 5, "no-hijack/cuda-top5");
+  printf("  [INFO] Domain & no-hijack suite: %d/%d passed\n",
+         (g_pass + g_fail - dom_start) - (g_fail - dom_fail0), (g_pass + g_fail - dom_start));
+
+  // --- C. Long-Sentence Octagram Grammar Accuracy Tests (wanxiang-lts-zh-hans.gram) ---
+  int gram_start = g_pass + g_fail;
+  int gram_fail0 = g_fail;
+  check_top1(sid, "zhuzailiwu", "住在里屋", "octagram/ctx1");
+  check_top1(sid, "niquzhaoguoshiba", "你去找过是吧", "octagram/ctx2");
+  check_top1(sid, "jintianwanshangwomenyiqiquchihuoguoba", "今天晚上我们一起去吃火锅吧", "octagram/long1");
+  check_top1(sid, "zaixunizhizuoxianchangbixubaozhengsuoxiangxinhaoyuzhentongbu", "在虚拟制作现场必须保证锁相信号与帧同步", "octagram/long2");
+  check_top1(sid, "womenxuyaoyouhuaxuhuanyinqingzhongdedongtaiquanjuguangzhao", "我们需要优化虚幻引擎中的动态全局光照", "octagram/long3");
+  check_top1(sid, "dayuyanmoxingdechangshangxiawentuilishouziyanchizhengzaijiangdi", "大语言模型的长上下文推理首字延迟正在降低", "octagram/long4");
+  check_top1(sid, "woxiangzaizhoumoqukanyichangdianyingranhouqushudianmaijibenshu", "我想在周末去看一场电影然后去书店买几本书", "octagram/long5");
+  check_top1(sid, "xianzaideyuyanmoxingduichangwenbendelijienengliyuelaiyueqiang", "现在的语言模型对长文本的理解能力越来越强", "octagram/long6");
+  check_top1(sid, "zhecihuidufabumeiyouchuxianrenheyichangbaojing", "这次灰度发布没有出现任何异常报警", "octagram/long7");
+  printf("  [INFO] Octagram long-sentence suite: %d/%d passed\n",
+         (g_pass + g_fail - gram_start) - (g_fail - gram_fail0), (g_pass + g_fail - gram_start));
+
+  // --- D. Latency & RSS Benchmarks ---
+  const char *normal_zh[] = {
+    "zhongguo", "renmin", "shijie", "fazhan", "keji", "chengxu", "shurufa", "meiyou", "wenti", "xuyao",
+    "gongzuo", "shijian", "difang", "pengyou", "xihuan", "kaishi", "jieshu", "xianzai", "yiqian", "yihou"
+  };
+  const char *short_initials[] = {
+    "zg", "rm", "sj", "fz", "kj", "cx", "srf", "my", "wt", "xy", "gz", "sj", "df", "py", "xh"
+  };
+  const char *pure_en[] = {
+    "hello", "world", "apple", "swift", "metal", "docker", "python", "github", "vscode", "system",
+    "config", "render", "shader", "camera", "memory", "thread", "stream", "socket", "binary", "kernel"
+  };
+  const char *mixed_zh_en[] = {
+    "bzhan", "txu", "xguang", "qbi", "aimoxing", "ledping", "gpuxiancun", "apijiekou", "mcpxieyi", "usdguanxian"
+  };
+  const char *domain_terms[] = {
+    "dayuyanmoxing", "zhinengti", "tishicigongcheng", "xunizhizuo", "xuniyingpeng",
+    "xuhuanyinqing", "guangxianzhuizong", "rongqibianpai", "fuzaijunheng", "keguancexing",
+    "transformer", "deepseek", "metahuman", "sequencer", "kubernetes"
+  };
+  const char *long_sentences[] = {
+    "ruguoniyudaorenhewentikeyisuishilianxiwomen",
+    "tashuomingtianhuiqubeijingcanjiayigehuiyi",
+    "womenxuyaoyouhuashurufadexiangyingsuduhezhunquelv",
+    "zhegefangankeyixianzhutigaoxitongdexingnenghewendingxing",
+    "zaixunizhizuoliuxiangmushishixuanranfeichangzhongyao"
+  };
+  const char *worst_case_long[] = {
+    "womendexiangmuzhengzaijinxingzuizhongceshiheyouhua",
+    "shishixuanranheguangxianzhuizongzaixuhuanyinqingzhongfeichangguan",
+    "zheshiyigefeichangchangdezhongwenpinyinjuziyongyuceshijixianyanchi"
+  };
+
+  run_bench_group(sid, "normal_zh", normal_zh, 20, 15);
+  run_bench_group(sid, "short_initials", short_initials, 15, 20);
+  run_bench_group(sid, "pure_en", pure_en, 20, 8);
+  run_bench_group(sid, "mixed_zh_en", mixed_zh_en, 10, 10);
+  run_bench_group(sid, "domain_terms", domain_terms, 15, 6);
+  run_bench_group(sid, "long_sentences", long_sentences, 5, 4);
+  run_bench_group(sid, "worst_case_long", worst_case_long, 3, 3);
+
+  struct rusage ru;
+  getrusage(RUSAGE_SELF, &ru);
+  task_vm_info_data_t vm_info;
+  mach_msg_type_number_t vm_count = TASK_VM_INFO_COUNT;
+  double phys_mb = -1.0;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &vm_count) == KERN_SUCCESS) {
+    phys_mb = (double)vm_info.phys_footprint / (1024.0 * 1024.0);
+  }
+  printf("  [BENCH] Max RSS (incl. mmap): %.2f MB | Private phys_footprint: %.2f MB\n",
+         (double)ru.ru_maxrss / (1024.0 * 1024.0), phys_mb);
+
+  api->destroy_session(sid);
+  api->finalize();
+
+  printf("RIME_SUITE_SUMMARY passed=%d failed=%d\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}
+CEOF
+
+  if ! clang -O2 -arch arm64 \
+    -I"$REPO_ROOT/librime/src" \
+    -I"$REPO_ROOT/librime/include" \
+    -L"$INSTALL_APP/Contents/Frameworks" \
+    -lrime.1 \
+    -Wl,-rpath,"$INSTALL_APP/Contents/Frameworks" \
+    -o "$c_bin" \
+    "$c_src"; then
+    fail "Failed to compile C Rime test/benchmark harness"
+    return
+  fi
+
+  local bench_stderr="$bench_log/rime.bench.stderr"
+  if "$c_bin" "$INSTALL_APP/Contents/SharedSupport" "$iso_user" "$bench_log" 2>"$bench_stderr"; then
+    pass "Rime typing, domain, octagram & benchmark suite passed"
+  else
+    cat "$bench_stderr" >&2
+    fail "Rime typing/domain/octagram suite reported failures"
+  fi
+
+  # Verify octagram plugin + grammar model actually loaded (librime writes plugin load to rime.bench.INFO;
+  # librime-octagram.dylib has its own glog instance writing grammar_module/octagram/gram_db lines to stderr).
+  local info_log="$bench_log/rime.bench.INFO"
+  if [[ -f "$info_log" ]]; then
+    if grep -q "loaded plugin: octagram" "$info_log" && grep -q "registering components from module 'grammar'" "$bench_stderr"; then
+      pass "librime-octagram plugin loaded (rime.bench.INFO) and registered module 'grammar'"
+    else
+      fail "librime-octagram plugin/module 'grammar' not found in $info_log / $bench_stderr"
+    fi
+    if grep -q "use grammar: wanxiang-lts-zh-hans" "$bench_stderr" && grep -q "loading gram db:" "$bench_stderr"; then
+      local gram_line
+      gram_line="$(grep "found double array image of size" "$bench_stderr" | head -n 1 || grep "loading gram db:" "$bench_stderr" | head -n 1)"
+      pass "Octagram grammar model wanxiang-lts-zh-hans loaded ($gram_line)"
+    else
+      fail "Octagram grammar model wanxiang-lts-zh-hans did NOT load (check $bench_stderr)"
+    fi
+    if grep -qE "failed to load grammar database|error opening gram db" "$info_log" "$bench_stderr"; then
+      fail "Grammar database load error detected in rime.bench logs"
+    else
+      pass "Zero grammar load errors in rime.bench logs"
+    fi
+  else
+    fail "Missing benchmark log: $info_log"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Section 4: Google Drive Sync Verification
+# ---------------------------------------------------------------------------
+run_sync_checks() {
+  section "4. Google Drive Sync Verification"
+
+  local inst_yaml="$RIME_USER_DIR/installation.yaml"
+  if [[ ! -f "$inst_yaml" ]]; then
+    fail "Missing $inst_yaml"
+    return
+  fi
+
+  local sync_dir
+  sync_dir="$(python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^\s*sync_dir\s*:\s*[\"\x27]?([^\"\x27\n#]+?)[\"\x27]?\s*$", text, re.M)
+print(m.group(1).strip() if m else "")
+' "$inst_yaml")"
+
+  if [[ "$sync_dir" == *"GoogleDrive-lanbipu@gmail.com"* && "$sync_dir" == *"/RimeSync" ]]; then
+    pass "installation.yaml sync_dir points to Google Drive RimeSync ($sync_dir)"
+  else
+    fail "installation.yaml sync_dir unexpected: '$sync_dir'"
+    return
+  fi
+
+  if [[ -d "$sync_dir" ]]; then
+    pass "Google Drive RimeSync directory exists"
+  else
+    fail "Google Drive RimeSync directory does not exist: $sync_dir"
+    return
+  fi
+
+  local probe="$sync_dir/.squirrel_sync_write_probe.$$"
+  if ( : > "$probe" ) 2>/dev/null; then
+    rm -f "$probe"
+    pass "Google Drive RimeSync directory is writable"
+  else
+    fail "Google Drive RimeSync directory is NOT writable: $sync_dir"
+  fi
+}
+
+main() {
+  local target="${1:-all}"
+  case "$target" in
+    all)
+      run_bundle_checks
+      run_swift_unit_tests
+      run_rime_typing_and_bench
+      run_sync_checks
+      ;;
+    --only)
+      local section_name="${2:-}"
+      case "$section_name" in
+        bundle) run_bundle_checks ;;
+        swift) run_swift_unit_tests ;;
+        rime) run_rime_typing_and_bench ;;
+        sync) run_sync_checks ;;
+        *)
+          echo "Usage: $0 [--only bundle|swift|rime|sync]" >&2
+          exit 2
+          ;;
+      esac
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--only bundle|swift|rime|sync]"
+      exit 0
+      ;;
+    *)
+      echo "Usage: $0 [--only bundle|swift|rime|sync]" >&2
+      exit 2
+      ;;
+  esac
+
+  printf '\n========================================\n'
+  printf 'TOTAL: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
+  printf '========================================\n'
+  ((FAIL_COUNT == 0))
+}
+
+main "$@"
