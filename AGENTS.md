@@ -125,17 +125,17 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
 - Hardened deploy flow: safe `TMPDIR` fallback (`getconf DARWIN_USER_TEMP_DIR` / `/tmp`), global `STAGE_DIR` `EXIT` cleanup trap, `SIGKILL` escalation if a running `Squirrel` survives `--quit`/`SIGTERM`, and automatic Google Drive `custom_dicts_backup/` sync after `rime_deployer --build`.
 
 ### Pure C++ Rime Stack (`~/Library/Rime/`)
-- **Schema**: `rime_ice` (pure C++, zero Lua, zero Emoji, `page_size: 5`, `melt_eng/enable_completion: true` for English prefix completion).
-- **Language Model (`librime-octagram`)**: `wanxiang-lts-zh-hans.gram` (`373 MB`, mmap read-only, ~`5 MB` private `phys_footprint`) enabled in `rime_ice.schema.yaml` (`collocation_max_length: 8`, `collocation_min_length: 2`, `collocation_penalty: -16`, `non_collocation_penalty: -6`, `weak_collocation_penalty: -100`, `rear_penalty: -20`; `translator`: `contextual_suggestions: true`, `max_homophones: 7`, `max_homographs: 7`).
+- **Schema**: `rime_ice` (pure C++, zero Lua, zero Emoji, `page_size: 5`, `melt_eng/enable_completion: true` + `melt_eng/enable_user_dict: true` for English prefix completion and pure-C++ learning memory via `melt_eng.userdb`).
+- **Language Model (`librime-octagram`)**: `wanxiang-lts-zh-hans.gram` (`373 MB`, mmap read-only, ~`6 MB` private `phys_footprint`) enabled in `rime_ice.schema.yaml` (`collocation_max_length: 8`, `collocation_min_length: 2`, `collocation_penalty: -16`, `non_collocation_penalty: -6`, `weak_collocation_penalty: -100`, `rear_penalty: -20`; `translator`: `contextual_suggestions: true`, `max_homophones: 7`, `max_homographs: 7`).
   - *Live verification note*: `rime.squirrel.INFO` logs `loaded plugin: octagram`, while `librime-octagram.dylib`'s separate uninitialized glog writes `use grammar:` / `gram_db.cc` lines to stderr (`/dev/null` under `launchd`). Verify live `.gram` mmap on a running `Squirrel` process (after typing) with `lsof -p <pid> | grep -E 'wanxiang-lts-zh-hans\.gram|librime-octagram'` and `vmmap -summary <pid>`.
-- **Dictionaries** (`rime_ice.table.bin` = `17 MB`, `melt_eng.prism.bin` = `1.1 MB`):
+- **Dictionaries** (`rime_ice.table.bin` = `17 MB`, `melt_eng.prism.bin` = `901 KB`):
   - Base `rime_ice` simplified dictionaries
   - `cn_dicts/domain_tech_vp.dict.yaml`: **761** curated Chinese terms across AI, Virtual Production, Unreal Engine, and IT
-  - `melt_eng` (`enable_completion: true`) + `en_dicts/en_domain.dict.yaml`: **704** English technical terms across AI/VP/UE/IT (zero digit codes, zero unreachable `<=3`-char uppercase codes, 704/704 reachable in `melt_eng`, zero Chinese word hijacks)
+  - `melt_eng` (`enable_completion: true`, `enable_user_dict: true`) + `en_dicts/{en_domain,en_ext,en}.dict.yaml`: **704** custom English technical terms in `en_domain.dict.yaml` across AI/VP/UE/IT (zero digit codes, zero unreachable `<=3`-char uppercase codes, 704/704 reachable in `melt_eng`, zero Chinese word hijacks). Single-syllable entries with stripped-alnum length `>=4` across all three `en_dicts/*.dict.yaml` files normalize column-2 codes to stripped lowercase (preserving column-1 display casing like `Antigravity`, `Kubernetes`, `DeepSeek`, `MetaHuman`, and leaving `<=3`-char uppercase codes untouched) so `TableTranslator::Memorize()` writes lowercase keys into `melt_eng.userdb` that match `UserDictionary::LookupWords()` case-sensitive lowercase prefix scans.
   - `en_dicts/cn_en.txt`: mixed CN-EN terms (**+87** domain additions, 1,088 total; letter-only codes)
   - `custom_phrase.txt`: strictly clash-free acronyms/tokens (**+109** domain additions + 19 base = **128** total: `cpu`, `gpu`, `rag`, `vllm`, `lora`, `rlhf`, `led`, `usd`, `exr`, `lut`, `icvfx`, `ocio`, `aces`, `ue`, `hlod`, `vsm`, `mrq`, `pcg`, `vcam`, `ndisplay`, `livelink`, `grpc`, `docker`, etc.)
 - **Input Switching**: `good_old_caps_lock: true`, `Shift_L`/`Shift_R: noop` (pairs with macOS native Caps Lock `ABC <-> Squirrel`), **zero `ascii_mode: true` in `app_options`** (only 8 client compatibility entries for Terminal, iTerm2, Alacritty, MacVim, Emacs, Chrome, Edge, Telegram).
-- **Cloud Sync**: `installation.yaml` preserves `installation_id: "9332b661-fa88-4cc6-b68a-0727e379fb7c"` and sets `sync_dir: "/Users/lan/Library/CloudStorage/GoogleDrive-lanbipu@gmail.com/我的云端硬盘/RimeSync"` (`Squirrel --sync` syncs 10 top-level user config/userdb files, excluding `.gram`; `scripts/build-deploy-local.sh` automatically mirrors `cn_dicts/domain_tech_vp.dict.yaml`, `en_dicts/en_domain.dict.yaml`, and `en_dicts/cn_en.txt` to `$sync_dir/custom_dicts_backup/` whenever `sync_dir` is writable).
+- **Cloud Sync**: `installation.yaml` preserves `installation_id: "9332b661-fa88-4cc6-b68a-0727e379fb7c"` and sets `sync_dir: "/Users/lan/Library/CloudStorage/GoogleDrive-lanbipu@gmail.com/我的云端硬盘/RimeSync"` (`Squirrel --sync` syncs top-level user config & userdb snapshots — `rime_ice.userdb.txt` and, once `melt_eng.userdb` is created on active typing, `melt_eng.userdb.txt` — excluding `.gram`; `scripts/build-deploy-local.sh` automatically mirrors 5 dict files — `cn_dicts/domain_tech_vp.dict.yaml`, `en_dicts/en_domain.dict.yaml`, `en_dicts/en_ext.dict.yaml`, `en_dicts/en.dict.yaml`, and `en_dicts/cn_en.txt` — to `$sync_dir/custom_dicts_backup/` whenever `sync_dir` is writable).
 
 ---
 
@@ -152,34 +152,35 @@ All Swift and build customizations live in `sources/`, `resources/`, `Makefile`,
    - macOS 15 restricts programmatic enabling of third-party input sources; on a fresh machine, enable Squirrel once in *System Settings -> Keyboard -> Input Sources*. `TISRegisterInputSource` and `TISSelectInputSource` work normally.
 5. **Squirrel YAML color byte order is BGR (`0xBBGGRR` / `0xAABBGGRR`)**:
    - Example: RGB `#0069DC` is written `0xDC6900` in `squirrel.custom.yaml`.
-6. **Never hijack common Chinese pinyin or initials in `custom_phrase.txt` or `cn_en.txt`**:
+6. **Never hijack common Chinese pinyin or initials in `custom_phrase.txt` or `cn_en.txt` (and keep `>=4`-char `en_dicts` codes lowercase)**:
    - Never bind codes like `ai` (爱), `lu` (路), `de` (的), `he` (和), `ma` (吗), `hdr` (很多人), `sql` (失去了), `ssh` (事实), `sdk` (速度快), `dcc` (多层次), `cg` (成功), `mrg` (没人敢), `mini` (迷你), `cuda` (粗大), or high-frequency 简拼 like `bug` (不过), `cli` (处理), `jit` (集团), `ndi` (年底), `dit` (地图), `pip` (批评), `nat` (那天), `sdi` (上帝), `dpo` (打破), `ppo` (婆婆), `sla` (沙拉).
    - `speller/alphabet` contains letters only (`a-zA-Z`) — never put digits in `en_dicts/en_domain.dict.yaml` or `en_dicts/cn_en.txt` codes.
+   - Because `TableTranslator::Memorize()` stores raw column-2 codes while `UserDictionary::LookupWords()` scans case-sensitively on lowercase input, always keep column-2 codes of `>=4`-char `en_dicts/*.dict.yaml` entries in stripped lowercase (preserving column-1 casing) so English learning works for capitalized words.
 7. **Clean `${TMPDIR}squirrel_launch.json` after rapid dev restarts**:
    - `SquirrelApplicationDelegate.problematicLaunchDetected()` writes `squirrel_launch.json` into the user temp dir to catch crash loops; both `build-deploy-local.sh` and `test-local.sh` clean it up using a safe `resolve_tmpdir` fallback (`$TMPDIR` -> `getconf DARWIN_USER_TEMP_DIR` -> `/tmp`) so dev loops never false-trigger even with `TMPDIR` unset.
-8. **Keep tests isolated from user's live `rime_ice.userdb`**:
-   - `scripts/test-local.sh` runs its C/Swift harnesses against temporary `user_data_dir` directories with read-only symlinks and fresh Rime sessions per section so real user frequency history is never polluted and prior commits never bias octagram benchmarks.
+8. **Keep tests isolated from user's live `*.userdb` (`rime_ice.userdb` & `melt_eng.userdb`)**:
+   - `scripts/test-local.sh` runs its C/Swift harnesses against temporary `user_data_dir` directories that explicitly exclude all `*.userdb` (`rime_ice.userdb`, `melt_eng.userdb`) from symlinking, with fresh Rime sessions per section and `melt_eng` learning assertions running after benchmarks so live user databases are never locked or polluted and prior commits never bias octagram/latency benchmarks.
 
 ---
 
 ## 7. Measured Verification Baseline
 
-Measured on macOS 15.8.3 (`arm64`) against deployed `~/Library/Input Methods/Squirrel.app` with `librime-octagram.dylib` + `wanxiang-lts-zh-hans.gram` + `melt_eng/enable_completion: true` via `./scripts/test-local.sh` (**26 / 26** checks passed, `0` failed):
+Measured on macOS 15.8.3 (`arm64`) against deployed `~/Library/Input Methods/Squirrel.app` with `librime-octagram.dylib` + `wanxiang-lts-zh-hans.gram` + `melt_eng/enable_completion: true` + `melt_eng/enable_user_dict: true` via `./scripts/test-local.sh` (**28 / 28** checks passed, `0` failed):
 
 | Metric / Suite | Measured Result |
 | --- | --- |
 | Deployed `Squirrel.app` size | **21 MB** (`Frameworks/` `6.6 MB`, `rime-plugins/librime-octagram.dylib` `300 KB`, `MacOS/` `872 KB`) |
-| Bundle & Signature Checks | `codesign --verify --deep --strict` valid, single LaunchServices registration, `LSMinimumSystemVersion=15.0`, `TISIconIsTemplate=true`, `SUFeedURL` absent, `SUEnableAutomaticChecks=false`, 6/6 `.lproj/*.strings` valid |
+| Bundle & Signature Checks | `codesign --verify --deep --strict` valid, single LaunchServices registration, `LSMinimumSystemVersion=15.0`, `TISIconIsTemplate=true`, `SUFeedURL` absent, `SUEnableAutomaticChecks=false`, `melt_eng/enable_user_dict=true`, 6/6 `.lproj/*.strings` valid |
 | Live Icon Split (`TextInputMenuUI` + `KeyboardLayouts`) | Menu bar **`ㄓ`** (`IoU=0.881`, `812 px`), Cursor pill **`拼`** (`IoU=1.000`, `248 px` vs SCIM `260 px`) |
 | Swift Core + UI Unit Tests | **79 / 79 PASS** (`0` failures) |
-| Rime Typing + Domain + Completion + No-Hijack + Octagram | **166 / 166 PASS** (32 base + 125 domain/completion/no-hijack + 9 octagram long sentences) |
-| `initialize()` Latency | Cold **2.71 ms** · Warm avg **0.17 ms** (`0.16..0.18 ms`) |
-| Memory Footprint | Private `phys_footprint`: **4.77 MB** (Max RSS incl. mmap'd `373 MB` `.gram`: `255.73 MB`) |
-| `normal_zh` (1,845 keys) | avg **25.0 µs** · p50 **14.9 µs** · p95 **75.1 µs** · max **329.1 µs** |
-| `short_initials` (620 keys) | avg **35.1 µs** · p50 **26.5 µs** · p95 **66.0 µs** · max **89.6 µs** |
-| `pure_en` (920 keys) | avg **125.0 µs** · p50 **45.4 µs** · p95 **446.2 µs** · max **1.15 ms** |
-| `mixed_zh_en` (700 keys) | avg **81.7 µs** · p50 **31.4 µs** · p95 **380.7 µs** · max **452.7 µs** |
-| `domain_terms` (1,044 keys) | avg **83.6 µs** · p50 **30.7 µs** · p95 **387.6 µs** · max **782.1 µs** |
-| `long_sentences` (964 keys) | avg **496.8 µs** · p50 **246.5 µs** · p95 **1.84 ms** · max **3.16 ms** |
-| `worst_case_long` (543 keys) | avg **916.1 µs** · p50 **285.0 µs** · p95 **3.30 ms** · max **4.22 ms** (<½ of a 120Hz frame) |
-| Google Drive Sync (`Squirrel --sync` + `custom_dicts_backup/`) | Verified live write to `RimeSync/9332b661-fa88-4cc6-b68a-0727e379fb7c/` (10 files, `.gram` excluded) + 3/3 `custom_dicts_backup/` byte parity |
+| Rime Typing + Domain + Completion + No-Hijack + Octagram + `melt_eng` Learning | **200 / 200 PASS** (32 base + 125 domain/completion/no-hijack + 9 octagram long sentences + 34 `melt_eng` learning & restart persistence) |
+| `initialize()` Latency | Cold **7.33 ms** · Warm avg **0.48 ms** (`0.43..0.51 ms`) |
+| Memory Footprint | Private `phys_footprint`: **6.00 MB** (Max RSS incl. mmap'd `373 MB` `.gram`: `256.97 MB`) |
+| `normal_zh` (1,845 keys) | avg **25.8 µs** · p50 **15.7 µs** · p95 **75.6 µs** · max **332.5 µs** |
+| `short_initials` (620 keys) | avg **35.3 µs** · p50 **27.1 µs** · p95 **66.0 µs** · max **88.2 µs** |
+| `pure_en` (920 keys) | avg **122.3 µs** · p50 **45.3 µs** · p95 **433.2 µs** · max **1.15 ms** |
+| `mixed_zh_en` (700 keys) | avg **81.2 µs** · p50 **32.2 µs** · p95 **379.1 µs** · max **448.7 µs** |
+| `domain_terms` (1,044 keys) | avg **83.5 µs** · p50 **31.7 µs** · p95 **390.5 µs** · max **707.8 µs** |
+| `long_sentences` (964 keys) | avg **492.9 µs** · p50 **246.5 µs** · p95 **1.82 ms** · max **3.16 ms** |
+| `worst_case_long` (543 keys) | avg **906.7 µs** · p50 **280.8 µs** · p95 **3.35 ms** · max **4.24 ms** (<½ of a 120Hz frame) |
+| Google Drive Sync (`Squirrel --sync` + `custom_dicts_backup/`) | Verified live write to `RimeSync/9332b661-fa88-4cc6-b68a-0727e379fb7c/` (10 files incl. updated `rime_ice.schema.yaml`, `.gram` excluded) + 5/5 `custom_dicts_backup/` byte parity |

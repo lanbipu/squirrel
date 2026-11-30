@@ -156,6 +156,22 @@ run_bundle_checks() {
     fail "Missing compiled config: $built_sq"
   fi
 
+  # Verify melt_eng/enable_user_dict: true in compiled ~/Library/Rime/build/rime_ice.schema.yaml
+  local built_ice="$RIME_USER_DIR/build/rime_ice.schema.yaml"
+  if [[ -f "$built_ice" ]]; then
+    local melt_user_dict
+    melt_user_dict="$(awk '
+      /^melt_eng:[[:space:]]*$/ { in_melt=1; next }
+      in_melt && /^[^[:space:]#]/ { in_melt=0 }
+      in_melt && /^[[:space:]]+enable_user_dict:[[:space:]]*/ {
+        val=$0; sub(/^.*enable_user_dict:[[:space:]]*/, "", val); sub(/[[:space:]]*(#.*)?$/, "", val); print val; exit
+      }
+    ' "$built_ice")"
+    assert_eq "true" "${melt_user_dict:-MISSING}" "melt_eng/enable_user_dict=true in ~/Library/Rime/build/rime_ice.schema.yaml"
+  else
+    fail "Missing compiled schema: $built_ice"
+  fi
+
   # Live macOS icon-split verification:
   # - TextInputMenuUI InputSource.icon (TextInputMenuAgent pipeline) renders ㄓ (matches resources/rime.pdf)
   # - KeyboardLayouts KLInputSourceIconManager.indicatorImageForInputSource: (CursorUIViewService pipeline)
@@ -342,7 +358,7 @@ run_swift_unit_tests() {
   local test_log_dir="$TMP_WORK/swift_rime_log"
   mkdir -p "$test_rime_dir/build" "$test_log_dir"
 
-  # Symlink compiled user schema/tables read-only (except squirrel.yaml) so controller session has a live schema
+  # Symlink compiled user schema/tables read-only (except squirrel.yaml); never symlink *.userdb (rime_ice.userdb / melt_eng.userdb)
   local f
   for f in "$RIME_USER_DIR"/build/*; do
     [[ -e "$f" ]] || continue
@@ -824,7 +840,7 @@ SWIFT
 run_rime_typing_and_bench() {
   section "3. Rime Typing, Octagram Grammar, Domain Terms & Latency/RSS Benchmark"
 
-  # Build an isolated read-only-linked user_data_dir so user's live rime_ice.userdb is never polluted.
+  # Build an isolated read-only-linked user_data_dir so live *.userdb (rime_ice.userdb, melt_eng.userdb) are never locked or polluted.
   local iso_user="$TMP_WORK/rime_user"
   local bench_log="$TMP_WORK/rime_bench_log"
   mkdir -p "$iso_user" "$bench_log"
@@ -834,7 +850,7 @@ run_rime_typing_and_bench() {
     [[ -e "$entry" ]] || continue
     base="$(basename "$entry")"
     case "$base" in
-      *.userdb|user.yaml|installation.yaml|sync) continue ;;
+      *.userdb|*.userdb.*|user.yaml|installation.yaml|sync|.DS_Store) continue ;;
       *) ln -s "$entry" "$iso_user/$base" ;;
     esac
   done
@@ -990,6 +1006,51 @@ static void check_in_topN(RimeSessionId sid, const char *input, const char *expe
     g_fail++;
     fprintf(stderr, "  [FAIL] %s: input='%s' expected '%s' in top %d, got top1='%s'\n", label, input, expected, max_rank, top1);
   }
+}
+
+static void check_rank(RimeSessionId sid, const char *input, int rank_1based, const char *expected, const char *label) {
+  char top1[256], pre[256], cands[10][128];
+  int n = 0;
+  get_top1_and_preedit(sid, input, top1, sizeof(top1), pre, sizeof(pre), cands, &n, 10);
+  if (rank_1based >= 1 && rank_1based <= n && strcmp(cands[rank_1based - 1], expected) == 0) {
+    g_pass++;
+  } else {
+    g_fail++;
+    const char *got = (rank_1based >= 1 && rank_1based <= n) ? cands[rank_1based - 1] : "(out-of-range)";
+    fprintf(stderr, "  [FAIL] %s: input='%s' rank #%d expected='%s' got='%s'\n", label, input, rank_1based, expected, got);
+  }
+}
+
+static void check_not_in_topN(RimeSessionId sid, const char *input, const char *unexpected, int max_rank, const char *label) {
+  char top1[256], pre[256], cands[10][128];
+  int n = 0;
+  get_top1_and_preedit(sid, input, top1, sizeof(top1), pre, sizeof(pre), cands, &n, max_rank < 10 ? max_rank : 10);
+  bool found = false;
+  for (int i = 0; i < n; ++i) {
+    if (strcmp(cands[i], unexpected) == 0) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    g_pass++;
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] %s: input='%s' did not expect '%s' in top %d\n", label, input, unexpected, max_rank);
+  }
+}
+
+static void check_commit_top1(RimeSessionId sid, const char *seq, const char *expected, const char *label) {
+  reset_session(sid);
+  char out[256] = {0};
+  type_and_space(sid, seq, out, sizeof(out));
+  if (strcmp(out, expected) == 0) {
+    g_pass++;
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] %s: seq='%s' expected commit='%s' got='%s'\n", label, seq, expected, out);
+  }
+  api->clear_composition(sid);
 }
 
 static void check_preedit(RimeSessionId sid, const char *input, const char *expected, const char *label) {
@@ -1426,6 +1487,62 @@ int main(int argc, char **argv) {
   printf("  [BENCH] Max RSS (incl. mmap): %.2f MB | Private phys_footprint: %.2f MB\n",
          (double)ru.ru_maxrss / (1024.0 * 1024.0), phys_mb);
 
+  // --- E. Isolated melt_eng User-Dict Learning Regression (runs after benchmarks to avoid biasing D) ---
+  api->destroy_session(sid);
+  sid = api->create_session();
+  api->select_schema(sid, "rime_ice");
+  int learn_start = g_pass + g_fail;
+  int learn_fail0 = g_fail;
+
+  // Baseline before any English commits in isolated melt_eng.userdb
+  check_rank(sid, "anti", 1, "anti", "melt-learn/before-anti-1");
+  check_not_in_topN(sid, "anti", "Antigravity", 5, "melt-learn/before-anti-not-top5");
+  check_rank(sid, "antig", 1, "安提瓜", "melt-learn/before-antig-1");
+  check_rank(sid, "antig", 5, "Antigravity", "melt-learn/before-antig-5");
+  check_rank(sid, "kube", 1, "Kube", "melt-learn/before-kube-1");
+  check_rank(sid, "kube", 4, "Kubernetes", "melt-learn/before-kube-4");
+  check_rank(sid, "deep", 1, "deep", "melt-learn/before-deep-1");
+  check_not_in_topN(sid, "deep", "DeepSeek", 5, "melt-learn/before-deep-not-top5");
+  check_rank(sid, "meta", 1, "Meta", "melt-learn/before-meta-1");
+  check_not_in_topN(sid, "meta", "MetaHuman", 5, "melt-learn/before-meta-not-top5");
+
+  // Commit capitalized English words once each into isolated melt_eng.userdb
+  check_commit_top1(sid, "antigravity", "Antigravity", "melt-learn/commit-Antigravity");
+  check_commit_top1(sid, "kuber", "Kubernetes", "melt-learn/commit-Kubernetes");
+  check_commit_top1(sid, "deepseek", "DeepSeek", "melt-learn/commit-DeepSeek");
+  check_commit_top1(sid, "metah", "MetaHuman", "melt-learn/commit-MetaHuman");
+
+  // Immediate recall after 1x commit + zero Chinese hijack on 3-letter 'ant'
+  check_rank(sid, "ant", 1, "案头", "melt-learn/no-hijack-ant");
+  check_rank(sid, "anti", 1, "anti", "melt-learn/after-anti-1");
+  check_rank(sid, "anti", 2, "Antigravity", "melt-learn/after-anti-2");
+  check_rank(sid, "antig", 1, "安提瓜", "melt-learn/after-antig-1");
+  check_rank(sid, "antig", 2, "Antigravity", "melt-learn/after-antig-2");
+  check_rank(sid, "antigr", 1, "Antigravity", "melt-learn/after-antigr-1");
+  check_rank(sid, "kube", 1, "Kube", "melt-learn/after-kube-1");
+  check_rank(sid, "kube", 2, "Kubernetes", "melt-learn/after-kube-2");
+  check_rank(sid, "kuber", 1, "Kubernetes", "melt-learn/after-kuber-1");
+  check_rank(sid, "deep", 1, "deep", "melt-learn/after-deep-1");
+  check_rank(sid, "deep", 2, "DeepSeek", "melt-learn/after-deep-2");
+  check_rank(sid, "deeps", 1, "DeepSeek", "melt-learn/after-deeps-1");
+  check_rank(sid, "meta", 1, "Meta", "melt-learn/after-meta-1");
+  check_rank(sid, "meta", 3, "MetaHuman", "melt-learn/after-meta-3");
+  check_rank(sid, "metah", 1, "MetaHuman", "melt-learn/after-metah-1");
+
+  // Verify persistence across finalize() + initialize(NULL)
+  api->destroy_session(sid);
+  api->finalize();
+  api->initialize(NULL);
+  sid = api->create_session();
+  api->select_schema(sid, "rime_ice");
+  check_rank(sid, "anti", 2, "Antigravity", "melt-learn/persist-anti-2");
+  check_rank(sid, "antig", 2, "Antigravity", "melt-learn/persist-antig-2");
+  check_rank(sid, "kube", 2, "Kubernetes", "melt-learn/persist-kube-2");
+  check_rank(sid, "deep", 2, "DeepSeek", "melt-learn/persist-deep-2");
+  check_rank(sid, "meta", 3, "MetaHuman", "melt-learn/persist-meta-3");
+  printf("  [INFO] melt_eng learning suite: %d/%d passed\n",
+         (g_pass + g_fail - learn_start) - (g_fail - learn_fail0), (g_pass + g_fail - learn_start));
+
   api->destroy_session(sid);
   api->finalize();
 
@@ -1448,10 +1565,16 @@ CEOF
 
   local bench_stderr="$bench_log/rime.bench.stderr"
   if "$c_bin" "$INSTALL_APP/Contents/SharedSupport" "$iso_user" "$bench_log" 2>"$bench_stderr"; then
-    pass "Rime typing, domain, octagram & benchmark suite passed"
+    pass "Rime typing, domain, octagram, melt_eng learning & benchmark suite passed"
   else
     cat "$bench_stderr" >&2
-    fail "Rime typing/domain/octagram suite reported failures"
+    fail "Rime typing/domain/octagram/learning suite reported failures"
+  fi
+
+  if [[ -d "$iso_user/melt_eng.userdb" && ! -L "$iso_user/melt_eng.userdb" ]]; then
+    pass "Isolated melt_eng.userdb created in temp dir (live ~/Library/Rime/melt_eng.userdb untouched)"
+  else
+    fail "Expected isolated non-symlink melt_eng.userdb in $iso_user"
   fi
 
   # Verify octagram plugin + grammar model actually loaded (librime writes plugin load to rime.bench.INFO;
@@ -1527,6 +1650,8 @@ print(m.group(1).strip() if m else "")
   for rel in \
     "cn_dicts/domain_tech_vp.dict.yaml" \
     "en_dicts/en_domain.dict.yaml" \
+    "en_dicts/en_ext.dict.yaml" \
+    "en_dicts/en.dict.yaml" \
     "en_dicts/cn_en.txt"; do
     local src="$RIME_USER_DIR/$rel"
     local dst="$backup_root/$rel"

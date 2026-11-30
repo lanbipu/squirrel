@@ -465,6 +465,8 @@ print(m.group(1).strip() if m else "")
   for rel in \
     "cn_dicts/domain_tech_vp.dict.yaml" \
     "en_dicts/en_domain.dict.yaml" \
+    "en_dicts/en_ext.dict.yaml" \
+    "en_dicts/en.dict.yaml" \
     "en_dicts/cn_en.txt"; do
     src="$RIME_USER_DIR/$rel"
     [[ -f "$src" ]] || continue
