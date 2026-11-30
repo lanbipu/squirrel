@@ -1309,12 +1309,43 @@ int main(int argc, char **argv) {
   check_top1(sid, "keguancexing", "可观测性", "domain/IT");
   check_top1(sid, "neicunxielou", "内存泄漏", "domain/IT");
   check_top1(sid, "lingkaobei", "零拷贝", "domain/IT");
+  // Chinese AIGC brands & creative workflow terms (cn_dicts/domain_tech_vp.dict.yaml)
+  check_top1(sid, "jimeng", "即梦", "domain/AIGC-CN");
+  check_top1(sid, "keling", "可灵", "domain/AIGC-CN");
+  check_top1(sid, "hailuo", "海螺", "domain/AIGC-CN");
+  check_top1(sid, "hailuoshipin", "海螺视频", "domain/AIGC-CN");
+  check_top1(sid, "zhipuqingying", "智谱清影", "domain/AIGC-CN");
+  check_top1(sid, "tongyiwanxiang", "通义万相", "domain/AIGC-CN");
+  check_top1(sid, "shenduqiusuo", "深度求索", "domain/AIGC-CN");
+  check_top1(sid, "shouweizhen", "首尾帧", "domain/AIGC-CN");
+  check_top1(sid, "wenshengshipin", "文生视频", "domain/AIGC-CN");
+  check_top1(sid, "tushengshipin", "图生视频", "domain/AIGC-CN");
+  check_top1(sid, "jubuchonghui", "局部重绘", "domain/AIGC-CN");
+  check_top1(sid, "gaoqingfangda", "高清放大", "domain/AIGC-CN");
+  check_top1(sid, "jueseyizhixing", "角色一致性", "domain/AIGC-CN");
+  check_top1(sid, "yunjingkongzhi", "运镜控制", "domain/AIGC-CN");
 
   // English technical domain terms (en_dicts/en_domain.dict.yaml / melt_eng)
   check_top1(sid, "langchain", "LangChain", "domain/en-AI");
   check_top1(sid, "deepseek", "DeepSeek", "domain/en-AI");
   check_top1(sid, "anthropic", "Anthropic", "domain/en-AI");
   check_top1(sid, "comfyui", "ComfyUI", "domain/en-AI");
+  check_top1(sid, "magnific", "Magnific", "domain/en-AIGC");
+  check_top1(sid, "higgsfield", "Higgsfield", "domain/en-AIGC");
+  check_top1(sid, "freepik", "Freepik", "domain/en-AIGC");
+  check_top1(sid, "krea", "Krea", "domain/en-AIGC");
+  check_top1(sid, "recraft", "Recraft", "domain/en-AIGC");
+  check_top1(sid, "ideogram", "Ideogram", "domain/en-AIGC");
+  check_top1(sid, "civitai", "Civitai", "domain/en-AIGC");
+  check_top1(sid, "dreamina", "Dreamina", "domain/en-AIGC");
+  check_top1(sid, "seedream", "Seedream", "domain/en-AIGC");
+  check_top1(sid, "vidu", "Vidu", "domain/en-AIGC");
+  check_top1(sid, "pixverse", "PixVerse", "domain/en-AIGC");
+  check_top1(sid, "heygen", "HeyGen", "domain/en-AIGC");
+  check_top1(sid, "meshy", "Meshy", "domain/en-AIGC");
+  check_top1(sid, "tripo", "Tripo", "domain/en-AIGC");
+  check_top1(sid, "rodin", "Rodin", "domain/en-AIGC");
+  check_top1(sid, "topaz", "Topaz", "domain/en-AIGC");
   check_top1(sid, "brompton", "Brompton", "domain/en-VP");
   check_top1(sid, "optitrack", "OptiTrack", "domain/en-VP");
   check_top1(sid, "blackmagic", "Blackmagic", "domain/en-VP");
@@ -1340,6 +1371,13 @@ int main(int argc, char **argv) {
   check_top1(sid, "davinc", "DaVinci", "domain/en-completion");
   check_top1(sid, "deepse", "DeepSeek", "domain/en-completion");
   check_top1(sid, "opentele", "OpenTelemetry", "domain/en-completion");
+  check_top1(sid, "higgs", "Higgsfield", "domain/en-completion-AIGC");
+  check_top1(sid, "freep", "Freepik", "domain/en-completion-AIGC");
+  check_top1(sid, "dreami", "Dreamina", "domain/en-completion-AIGC");
+  check_top1(sid, "seedr", "Seedream", "domain/en-completion-AIGC");
+  check_in_topN(sid, "magni", "Magnific", 5, "domain/en-completion-AIGC-top5");
+  check_top1(sid, "pixv", "脾虚", "no-hijack/en-completion-AIGC");
+  check_in_topN(sid, "pixv", "PixVerse", 5, "domain/en-completion-AIGC-top5");
   check_in_topN(sid, "transfo", "Transformer", 5, "domain/en-completion-top5");
   check_top1(sid, "langch", "浪潮", "no-hijack/en-completion");
   check_in_topN(sid, "langch", "LangChain", 5, "domain/en-completion-top5");
@@ -1347,6 +1385,15 @@ int main(int argc, char **argv) {
 
   // Mixed CN-EN terms (en_dicts/cn_en.txt)
   check_top1(sid, "aimoxing", "AI模型", "domain/cn_en");
+  check_top1(sid, "aishengtu", "AI生图", "domain/cn_en-AIGC");
+  check_top1(sid, "aiduanju", "AI短剧", "domain/cn_en-AIGC");
+  check_top1(sid, "aimanju", "AI漫剧", "domain/cn_en-AIGC");
+  check_top1(sid, "jimengai", "即梦AI", "domain/cn_en-AIGC");
+  check_top1(sid, "kelingai", "可灵AI", "domain/cn_en-AIGC");
+  check_top1(sid, "hailuoai", "海螺AI", "domain/cn_en-AIGC");
+  check_top1(sid, "comfyuigongzuoliu", "ComfyUI工作流", "domain/cn_en-AIGC");
+  check_top1(sid, "higgsfieldyunjing", "Higgsfield运镜", "domain/cn_en-AIGC");
+  check_top1(sid, "magnificfangda", "Magnific放大", "domain/cn_en-AIGC");
   check_top1(sid, "mcpxieyi", "MCP协议", "domain/cn_en");
   check_top1(sid, "ragjiansuo", "RAG检索", "domain/cn_en");
   check_top1(sid, "gpuxiancun", "GPU显存", "domain/cn_en");
@@ -1414,6 +1461,16 @@ int main(int argc, char **argv) {
   check_top1(sid, "dpo", "打破", "no-hijack/restored");
   check_top1(sid, "ppo", "婆婆", "no-hijack/restored");
   check_top1(sid, "sla", "沙拉", "no-hijack/restored");
+  // AIGC brand homophone no-hijack guards
+  check_top1(sid, "qingying", "轻盈", "no-hijack/AIGC-homophone");
+  check_in_topN(sid, "qingying", "清影", 5, "no-hijack/AIGC-qingying-top5");
+  check_top1(sid, "jianying", "坚硬", "no-hijack/AIGC-homophone");
+  check_in_topN(sid, "jianying", "剪映", 5, "no-hijack/AIGC-jianying-top5");
+  check_top1(sid, "shengshu", "生疏", "no-hijack/AIGC-homophone");
+  check_top1(sid, "miaohua", "描画", "no-hijack/AIGC-homophone");
+  check_in_topN(sid, "miaohua", "秒画", 5, "no-hijack/AIGC-miaohua-top5");
+  check_top1(sid, "falai", "发来", "no-hijack/AIGC-homophone");
+  check_in_topN(sid, "falai", "FalAI", 5, "no-hijack/AIGC-falai-top5");
   printf("  [INFO] Domain & no-hijack suite: %d/%d passed\n",
          (g_pass + g_fail - dom_start) - (g_fail - dom_fail0), (g_pass + g_fail - dom_start));
 
@@ -1505,12 +1562,15 @@ int main(int argc, char **argv) {
   check_not_in_topN(sid, "deep", "DeepSeek", 5, "melt-learn/before-deep-not-top5");
   check_rank(sid, "meta", 1, "Meta", "melt-learn/before-meta-1");
   check_not_in_topN(sid, "meta", "MetaHuman", 5, "melt-learn/before-meta-not-top5");
+  check_rank(sid, "magni", 1, "magnify", "melt-learn/before-magni-1");
+  check_rank(sid, "magni", 2, "Magnific", "melt-learn/before-magni-2");
 
   // Commit capitalized English words once each into isolated melt_eng.userdb
   check_commit_top1(sid, "antigravity", "Antigravity", "melt-learn/commit-Antigravity");
   check_commit_top1(sid, "kuber", "Kubernetes", "melt-learn/commit-Kubernetes");
   check_commit_top1(sid, "deepseek", "DeepSeek", "melt-learn/commit-DeepSeek");
   check_commit_top1(sid, "metah", "MetaHuman", "melt-learn/commit-MetaHuman");
+  check_commit_top1(sid, "magnific", "Magnific", "melt-learn/commit-Magnific");
 
   // Immediate recall after 1x commit + zero Chinese hijack on 3-letter 'ant'
   check_rank(sid, "ant", 1, "案头", "melt-learn/no-hijack-ant");
@@ -1528,6 +1588,7 @@ int main(int argc, char **argv) {
   check_rank(sid, "meta", 1, "Meta", "melt-learn/after-meta-1");
   check_rank(sid, "meta", 3, "MetaHuman", "melt-learn/after-meta-3");
   check_rank(sid, "metah", 1, "MetaHuman", "melt-learn/after-metah-1");
+  check_rank(sid, "magni", 1, "Magnific", "melt-learn/after-magni-1");
 
   // Verify persistence across finalize() + initialize(NULL)
   api->destroy_session(sid);
@@ -1540,6 +1601,7 @@ int main(int argc, char **argv) {
   check_rank(sid, "kube", 2, "Kubernetes", "melt-learn/persist-kube-2");
   check_rank(sid, "deep", 2, "DeepSeek", "melt-learn/persist-deep-2");
   check_rank(sid, "meta", 3, "MetaHuman", "melt-learn/persist-meta-3");
+  check_rank(sid, "magni", 1, "Magnific", "melt-learn/persist-magni-1");
   printf("  [INFO] melt_eng learning suite: %d/%d passed\n",
          (g_pass + g_fail - learn_start) - (g_fail - learn_fail0), (g_pass + g_fail - learn_start));
 
