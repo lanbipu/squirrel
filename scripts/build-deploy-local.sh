@@ -110,6 +110,38 @@ copy_thin_arm64() {
   chmod 755 "$dst"
 }
 
+thin_arm64_inplace() {
+  local bin="$1"
+  require_path "$bin"
+  local archs
+  archs="$(lipo -archs "$bin")"
+  if [[ "$archs" == "arm64" ]]; then
+    return 0
+  elif [[ " $archs " == *" arm64 "* ]]; then
+    local tmp="${bin}.arm64.tmp"
+    local mode
+    mode="$(stat -f '%Lp' "$bin")"
+    lipo -thin arm64 "$bin" -output "$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$bin"
+  else
+    die "Binary does not contain arm64 slice: $bin (archs: $archs)"
+  fi
+}
+
+verify_all_macho_arm64() {
+  local bundle="$1"
+  local macho archs count=0
+  while IFS= read -r macho; do
+    [[ -n "$macho" ]] || continue
+    archs="$(lipo -archs "$macho")"
+    [[ "$archs" == "arm64" ]] || die "Non-arm64 Mach-O in bundle: ${macho#"$bundle/"} (archs: $archs)"
+    count=$((count + 1))
+  done < <(find "$bundle" -type f -exec file -b {} \; -print | awk 'NR%2==1 { desc=$0 } NR%2==0 { if (desc ~ /Mach-O/) print $0 }')
+  ((count > 0)) || die "No Mach-O binaries found in $bundle"
+  log "Verified all $count Mach-O binaries in bundle are strictly thin arm64"
+}
+
 set_plist_key() {
   local plist="$1"
   local key="$2"
@@ -334,7 +366,7 @@ assemble_bundle() {
   copy_thin_arm64 "$REPO_ROOT/lib/librime.1.dylib" "$frameworks_dir/librime.1.dylib"
   copy_thin_arm64 "$REPO_ROOT/lib/rime-plugins/librime-octagram.dylib" "$plugins_dir/librime-octagram.dylib"
 
-  # Sparkle.framework (preserve symlinks, strip Headers / PrivateHeaders / Modules)
+  # Sparkle.framework (preserve symlinks, strip Headers / PrivateHeaders / Modules, thin all 5 Mach-O binaries to arm64)
   cp -RP "$REPO_ROOT/Frameworks/Sparkle.framework" "$frameworks_dir/Sparkle.framework"
   rm -rf \
     "$frameworks_dir/Sparkle.framework/Headers" \
@@ -343,11 +375,17 @@ assemble_bundle() {
     "$frameworks_dir/Sparkle.framework/Versions/Current/Headers" \
     "$frameworks_dir/Sparkle.framework/Versions/Current/PrivateHeaders" \
     "$frameworks_dir/Sparkle.framework/Versions/Current/Modules"
+  local sparkle_ver
+  sparkle_ver="$(cd "$frameworks_dir/Sparkle.framework/Versions/Current" && pwd -P)"
+  thin_arm64_inplace "$sparkle_ver/Sparkle"
+  thin_arm64_inplace "$sparkle_ver/Autoupdate"
+  thin_arm64_inplace "$sparkle_ver/Updater.app/Contents/MacOS/Updater"
+  thin_arm64_inplace "$sparkle_ver/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"
+  thin_arm64_inplace "$sparkle_ver/XPCServices/Installer.xpc/Contents/MacOS/Installer"
 
-  # Resources & localizations
+  # Resources & localizations (keep repo resources/pinyin.pdf out of deployed bundle)
   cp -f \
     "$REPO_ROOT/resources/rime.pdf" \
-    "$REPO_ROOT/resources/pinyin.pdf" \
     "$REPO_ROOT/resources/squirrel_hans.tiff" \
     "$REPO_ROOT/LICENSE.txt" \
     "$REPO_ROOT/README.md" \
@@ -355,7 +393,7 @@ assemble_bundle() {
   generate_icns "$REPO_ROOT/resources/rime.pdf" "$resources_dir/RimeIcon.icns"
   convert_xcstrings "$REPO_ROOT/resources" "$resources_dir"
 
-  # Info.plist (local build metadata; disable Sparkle auto-checks & strip SUFeedURL)
+  # Info.plist (local build metadata; disable Sparkle auto-checks & strip Sparkle feed/installer/key entries)
   local plist="$contents/Info.plist"
   cp -f "$REPO_ROOT/resources/Info.plist" "$plist"
   set_plist_key "$plist" "CFBundleIdentifier" string "$BUNDLE_ID"
@@ -366,12 +404,17 @@ assemble_bundle() {
   set_plist_key "$plist" "LSMinimumSystemVersion" string "$MIN_MACOS_VERSION"
   set_plist_key "$plist" "SUEnableAutomaticChecks" bool "false"
   "$PLIST_BUDDY" -c "Delete :SUFeedURL" "$plist" >/dev/null 2>&1 || true
+  "$PLIST_BUDDY" -c "Delete :SUEnableInstallerLauncherService" "$plist" >/dev/null 2>&1 || true
+  "$PLIST_BUDDY" -c "Delete :SUPublicEDKey" "$plist" >/dev/null 2>&1 || true
   plutil -lint "$plist" >/dev/null
 
   # SharedSupport (squirrel.yaml, plum/*, opencc/*)
   cp -f "$REPO_ROOT/data/squirrel.yaml" "$shared_dir/"
   cp -f "$REPO_ROOT"/data/plum/* "$shared_dir/"
   cp -f "$REPO_ROOT"/data/opencc/* "$shared_dir/opencc/"
+
+  # Verify every Mach-O in the assembled bundle is strictly arm64
+  verify_all_macho_arm64 "$APP_BUNDLE"
 
   # Strip extended attributes before signing
   xattr -cr "$APP_BUNDLE"
@@ -508,8 +551,17 @@ deploy_atomically() {
 
   # Atomic swap into ~/Library/Input Methods prevents imklaunchagent from calling
   # CFBundleCreate on a half-copied bundle and poisoning its path cache with status=-50.
-  rm -rf "$INSTALL_APP"
-  mv "$STAGE_DIR/Squirrel.app" "$INSTALL_APP"
+  # Move any existing bundle to $STAGE_DIR/Squirrel.app.bak first so a failed swap rolls back cleanly.
+  local backup_app="$STAGE_DIR/Squirrel.app.bak"
+  if [[ -e "$INSTALL_APP" ]]; then
+    mv "$INSTALL_APP" "$backup_app"
+  fi
+  if ! mv "$STAGE_DIR/Squirrel.app" "$INSTALL_APP"; then
+    if [[ -e "$backup_app" && ! -e "$INSTALL_APP" ]]; then
+      mv "$backup_app" "$INSTALL_APP" || true
+    fi
+    die "Failed to move staged Squirrel.app into $INSTALL_APP"
+  fi
   codesign --verify --deep --strict "$INSTALL_APP"
   log "Atomically deployed to $INSTALL_APP"
 

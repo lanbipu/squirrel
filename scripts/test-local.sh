@@ -81,18 +81,39 @@ run_bundle_checks() {
   fi
 
   local bin
+  local sparkle_ver="$INSTALL_APP/Contents/Frameworks/Sparkle.framework/Versions/Current"
   for bin in \
     "$INSTALL_APP/Contents/MacOS/Squirrel" \
     "$INSTALL_APP/Contents/MacOS/rime_deployer" \
     "$INSTALL_APP/Contents/MacOS/rime_dict_manager" \
     "$INSTALL_APP/Contents/Frameworks/librime.1.dylib" \
-    "$INSTALL_APP/Contents/Frameworks/rime-plugins/librime-octagram.dylib"; do
+    "$INSTALL_APP/Contents/Frameworks/rime-plugins/librime-octagram.dylib" \
+    "$sparkle_ver/Sparkle" \
+    "$sparkle_ver/Autoupdate" \
+    "$sparkle_ver/Updater.app/Contents/MacOS/Updater" \
+    "$sparkle_ver/XPCServices/Downloader.xpc/Contents/MacOS/Downloader" \
+    "$sparkle_ver/XPCServices/Installer.xpc/Contents/MacOS/Installer"; do
     if [[ -f "$bin" ]]; then
       assert_eq "arm64" "$(lipo -archs "$bin")" "Thin arm64: ${bin#"$INSTALL_APP/"}"
     else
       fail "Missing binary: ${bin#"$INSTALL_APP/"}"
     fi
   done
+
+  local bad_macho="" total_macho=0 macho_file macho_arch
+  while IFS= read -r macho_file; do
+    [[ -n "$macho_file" ]] || continue
+    total_macho=$((total_macho + 1))
+    macho_arch="$(lipo -archs "$macho_file")"
+    if [[ "$macho_arch" != "arm64" ]]; then
+      bad_macho+="${macho_file#"$INSTALL_APP/"}($macho_arch) "
+    fi
+  done < <(find "$INSTALL_APP" -type f -exec file -b {} \; -print | awk 'NR%2==1 { desc=$0 } NR%2==0 { if (desc ~ /Mach-O/) print $0 }')
+  if ((total_macho >= 10)) && [[ -z "$bad_macho" ]]; then
+    pass "Full Mach-O sweep: all $total_macho binaries inside Squirrel.app are strictly arm64"
+  else
+    fail "Full Mach-O sweep failed (total=$total_macho, non-arm64='$bad_macho')"
+  fi
 
   local plugins=""
   if [[ -d "$INSTALL_APP/Contents/Frameworks/rime-plugins" ]]; then
@@ -105,10 +126,18 @@ run_bundle_checks() {
     "Info.plist LSMinimumSystemVersion=15.0"
   assert_eq "false" "$("$PLIST_BUDDY" -c "Print :SUEnableAutomaticChecks" "$plist" 2>/dev/null || echo MISSING)" \
     "Info.plist SUEnableAutomaticChecks=false"
-  if "$PLIST_BUDDY" -c "Print :SUFeedURL" "$plist" >/dev/null 2>&1; then
-    fail "Info.plist SUFeedURL should be absent"
+  local sparkle_key
+  for sparkle_key in SUFeedURL SUEnableInstallerLauncherService SUPublicEDKey; do
+    if "$PLIST_BUDDY" -c "Print :$sparkle_key" "$plist" >/dev/null 2>&1; then
+      fail "Info.plist $sparkle_key should be absent"
+    else
+      pass "Info.plist $sparkle_key absent"
+    fi
+  done
+  if [[ -e "$INSTALL_APP/Contents/Resources/pinyin.pdf" ]]; then
+    fail "Contents/Resources/pinyin.pdf should be absent from deployed bundle"
   else
-    pass "Info.plist SUFeedURL absent (Sparkle cannot overwrite local build)"
+    pass "Contents/Resources/pinyin.pdf absent from deployed bundle"
   fi
   assert_eq "true" "$("$PLIST_BUDDY" -c "Print :TISIconIsTemplate" "$plist" 2>/dev/null || echo MISSING)" \
     "Info.plist TISIconIsTemplate=true"
@@ -370,12 +399,13 @@ run_swift_unit_tests() {
     ln -s "$f" "$test_rime_dir/$(basename "$f")"
   done
 
-  # Create isolated compiled build/squirrel.yaml + build/test_overlay.schema.yaml for SquirrelConfig tests
+  # Create isolated compiled build/squirrel.yaml + build/test_overlay.schema.yaml + build/test_macos_light.schema.yaml for Swift unit tests
   cat > "$test_rime_dir/build/squirrel.yaml" <<'YAML'
 config_version: "test"
 style:
   candidate_list_layout: linear
   horizontal: true
+  inline_preedit: true
   corner_radius: 7.5
   hilited_corner_radius: 0
   border_height: -4
@@ -385,10 +415,53 @@ style:
   font_face: "PingFang SC-Regular"
   back_color: 0xF8F6F6
   border_color: 0x26000000
+preset_color_schemes:
+  macos_light:
+    name: macOS Light
+    back_color: 0xF8F6F6
+    border_color: 0x26000000
+    text_color: 0x807C7C
+    hilited_text_color: 0x1F1D1D
+    candidate_text_color: 0x3E3C3C
+    label_color: 0x807C7C
+    comment_text_color: 0x807C7C
+    hilited_candidate_back_color: 0xDC6900
+    hilited_candidate_text_color: 0xFFFFFF
+    hilited_candidate_label_color: 0xFFFFFF
+    hilited_comment_text_color: 0xFFEEE0
+    candidate_list_layout: linear
+    text_orientation: horizontal
+    inline_preedit: true
+    inline_candidate: false
+    translucency: false
+    mutual_exclusive: false
+    show_paging: false
+    shadow_size: 0
+    alpha: 1.0
+    corner_radius: 7
+    hilited_corner_radius: 0
+    border_height: -4
+    border_width: 1
+    border_line_width: 0.5
+    linear_separator: "   "
+    line_spacing: 0
+    spacing: 6
+    candidate_format: "[label]  [candidate][comment]"
+    font_face: "PingFang SC-Regular"
+    font_point: 16
+    label_font_face: ".AppleSystemUIFont"
+    label_font_point: 10
+    comment_font_face: ".AppleSystemUIFont"
+    comment_font_point: 10
 app_options:
   com.apple.Terminal:
     no_inline: true
     vim_mode: false
+  org.vim.MacVim:
+    no_inline: true
+    vim_mode: true
+  com.google.Chrome:
+    inline: true
 YAML
 
   cat > "$test_rime_dir/build/test_overlay.schema.yaml" <<'YAML'
@@ -399,6 +472,15 @@ style:
   corner_radius: 9.0
   back_color: not_a_valid_color
   candidate_text_color: 0x3E3C3C
+YAML
+
+  cat > "$test_rime_dir/build/test_macos_light.schema.yaml" <<'YAML'
+schema:
+  schema_id: test_macos_light
+  name: TestMacOSLight
+style:
+  color_scheme: macos_light
+  color_scheme_dark: macos_light
 YAML
 
   cat > "$swift_test_src" <<'SWIFT'
@@ -776,6 +858,213 @@ func runAllTests() {
     } else {
       expect(false, "SquirrelView: highlightedPreeditLayer path missing")
     }
+  }
+
+  // --- 8. REAL SquirrelPanel.load() + panel.update() with macos_light (28pt height, synchronous show() displayIfNeeded, click(at:), resize) ---
+  do {
+    let realPanel = SquirrelPanel(position: NSRect(x: 200, y: 400, width: 1, height: 18))
+    let panelMirror = Mirror(reflecting: realPanel)
+    let realBack = panelMirror.children.first { $0.label == "back" }?.value as? NSView
+    let realView = panelMirror.children.first { $0.label == "view" }?.value as? SquirrelView
+    expect(realBack?.isHidden == true, "SquirrelPanel: back NSVisualEffectView starts hidden on init")
+
+    let baseCfg = SquirrelConfig()
+    _ = baseCfg.openBaseConfig()
+    let macosCfg = SquirrelConfig()
+    expect(macosCfg.open(schemaID: "test_macos_light", baseConfig: baseCfg), "SquirrelPanel: open test_macos_light schema config")
+    realPanel.load(config: macosCfg, forDarkMode: false)
+    realPanel.load(config: macosCfg, forDarkMode: true)
+    macosCfg.close()
+    baseCfg.close()
+
+    realPanel.update(
+      preedit: "", selRange: .empty, caretPos: 0,
+      candidates: ["中国", "种过", "中过", "中果", "种果"],
+      comments: ["", "", "", "", ""],
+      labels: ["1", "2", "3", "4", "5"],
+      highlighted: 0, page: 0, lastPage: false, update: true
+    )
+    let firstFrame = realPanel.frame
+    let realViewMirror = realView.map { Mirror(reflecting: $0) }
+    let realPanelLayer = realViewMirror?.children.first { $0.label == "panelLayer" }?.value as? CAShapeLayer
+    let firstPathBox = realPanelLayer?.path?.boundingBoxOfPath
+    expect(abs(firstFrame.height - 28.0) < 0.5,
+           "SquirrelPanel(macos_light): real update() height is exact 28pt (got \(firstFrame.height))")
+    expect(realPanelLayer?.path != nil,
+           "SquirrelPanel(macos_light): panelLayer.path populated synchronously by show() on first frame")
+    expect(firstPathBox != nil && realView != nil && abs(firstPathBox!.width - realView!.bounds.width) < 1.0,
+           "SquirrelPanel(macos_light): panelLayer path width matches view bounds on first frame")
+    expect(realBack?.isHidden == true,
+           "SquirrelPanel(macos_light): back stays hidden when translucency == false")
+    let (firstHit, _, _) = realView?.click(at: NSPoint(x: 16, y: 14)) ?? (nil, nil, nil)
+    expect(firstHit == 0,
+           "SquirrelPanel(macos_light): view.click(at:) hits candidate 0 immediately after panel.update()")
+
+    // Resize panel with wider candidates and verify panelLayer width & hit path update synchronously without bypassing show()
+    realPanel.update(
+      preedit: "", selRange: .empty, caretPos: 0,
+      candidates: ["大语言模型推理优化引擎", "虚拟制作实时渲染管线", "虚幻引擎动态全局光照"],
+      comments: ["", "", ""],
+      labels: ["1", "2", "3"],
+      highlighted: 0, page: 0, lastPage: true, update: true
+    )
+    let resizedFrame = realPanel.frame
+    let resizedPathBox = realPanelLayer?.path?.boundingBoxOfPath
+    expect(resizedFrame.width > firstFrame.width + 50 && abs(resizedFrame.height - 28.0) < 0.5,
+           "SquirrelPanel(macos_light): resized frame grows horizontally while keeping 28pt height (\(firstFrame.width) -> \(resizedFrame.width))")
+    expect(resizedPathBox != nil && realView != nil && abs(resizedPathBox!.width - realView!.bounds.width) < 1.0 &&
+           resizedPathBox!.width > (firstPathBox?.width ?? 0) + 50,
+           "SquirrelPanel(macos_light): panelLayer path width updates synchronously on resize")
+    let (resizedHit, _, _) = realView?.click(at: NSPoint(x: (realView?.bounds.width ?? 0) - 24, y: 14)) ?? (nil, nil, nil)
+    expect(resizedHit == 2,
+           "SquirrelPanel(macos_light): view.click(at:) hits candidate 2 immediately after resize")
+    realPanel.hide()
+  }
+
+  // --- 9. hasUpdateFeed gate, menu(), activateServer/deactivateServer full modifier sync/reset, app_options reset, hasSchemaStyleOverride & syncCustomDictsBackup ---
+  do {
+    final class MockTextInputClient: NSObject, IMKTextInput {
+      let bundleID: String
+      init(bundleID: String) { self.bundleID = bundleID }
+      func insertText(_ string: Any!, replacementRange: NSRange) {}
+      func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
+      func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+      func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+      func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
+      func length() -> Int { 0 }
+      func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+      func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
+        lineRect?.pointee = NSRect(x: 200, y: 400, width: 1, height: 18)
+        return [:]
+      }
+      func validAttributesForMarkedText() -> [Any]! { [] }
+      func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
+      func selectMode(_ modeIdentifier: String!) {}
+      func supportsUnicode() -> Bool { true }
+      func bundleIdentifier() -> String! { bundleID }
+      func windowLevel() -> CGWindowLevel { 0 }
+      func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+      func uniqueClientIdentifierString() -> String! { bundleID }
+      func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { "" }
+      func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+    }
+
+    // hasUpdateFeed == false hides Check for Updates menu item
+    expect(!delegate.hasUpdateFeed, "SquirrelApplicationDelegate: hasUpdateFeed == false when SUFeedURL absent")
+    delegate.checkForUpdates()
+    delegate.loadSettings()
+
+    let ctrl = SquirrelInputController(server: nil, delegate: nil, client: nil)!
+    let menu = ctrl.menu()!
+    let hasUpdateMenuItem = menu.items.contains { $0.action == #selector(SquirrelInputController.checkForUpdates) }
+    expect(!hasUpdateMenuItem && menu.items.count == 5,
+           "SquirrelInputController: menu() hides Check for Updates when hasUpdateFeed == false (items=\(menu.items.count))")
+
+    // Full 5-modifier mapping + activateServer sync + deactivateServer reset
+    let allCG: CGEventFlags = [.maskAlphaShift, .maskShift, .maskControl, .maskAlternate, .maskCommand]
+    let mappedAll = SquirrelInputController.modifierFlags(from: allCG)
+    expect(mappedAll == [.capsLock, .shift, .control, .option, .command],
+           "SquirrelInputController: modifierFlags(from:) maps all 5 hardware modifiers")
+    expect(SquirrelInputController.modifierFlags(from: []) == [],
+           "SquirrelInputController: modifierFlags(from:) maps empty flags to []")
+
+    func readLastModifiers(_ c: SquirrelInputController) -> NSEvent.ModifierFlags {
+      (Mirror(reflecting: c).children.first { $0.label == "lastModifiers" }?.value as? NSEvent.ModifierFlags) ?? []
+    }
+    let hwExpected = SquirrelInputController.modifierFlags(from: CGEventSource.flagsState(.combinedSessionState))
+    ctrl.activateServer(nil)
+    expect(readLastModifiers(ctrl) == hwExpected,
+           "SquirrelInputController: activateServer syncs all 5 modifier flags from hardware state")
+    if let fakeModsEvent = NSEvent.keyEvent(
+      with: .flagsChanged, location: .zero, modifierFlags: [.shift, .control, .option, .command],
+      timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(kVK_Shift)
+    ) {
+      _ = ctrl.handle(fakeModsEvent, client: nil)
+      expect(readLastModifiers(ctrl) == [.shift, .control, .option, .command],
+             "SquirrelInputController: flagsChanged records modifier state prior to deactivateServer")
+    }
+    ctrl.deactivateServer(nil)
+    expect(readLastModifiers(ctrl) == [],
+           "SquirrelInputController: deactivateServer resets lastModifiers to []")
+    ctrl.activateServer(nil)
+    expect(readLastModifiers(ctrl) == hwExpected,
+           "SquirrelInputController: re-activateServer re-syncs hardware modifiers cleanly")
+
+    // app_options reset on app switch without clobbering unrelated session options
+    let sid = (Mirror(reflecting: ctrl).children.first { $0.label == "session" }?.value as? RimeSessionId) ?? 0
+    let clientTerm = MockTextInputClient(bundleID: "com.apple.Terminal")
+    let clientMacVim = MockTextInputClient(bundleID: "org.vim.MacVim")
+    let clientChrome = MockTextInputClient(bundleID: "com.google.Chrome")
+    let clientNotes = MockTextInputClient(bundleID: "com.apple.Notes")
+
+    rimeAPI.set_option(sid, "ascii_punct", true)
+    ctrl.activateServer(clientTerm)
+    expect(rimeAPI.get_option(sid, "no_inline") == true && rimeAPI.get_option(sid, "vim_mode") == false &&
+           rimeAPI.get_option(sid, "soft_cursor") == true && rimeAPI.get_option(sid, "ascii_punct") == true,
+           "app_options: com.apple.Terminal sets no_inline=true, soft_cursor=true without touching ascii_punct")
+
+    ctrl.deactivateServer(clientTerm)
+    ctrl.activateServer(clientMacVim)
+    expect(rimeAPI.get_option(sid, "no_inline") == true && rimeAPI.get_option(sid, "vim_mode") == true &&
+           rimeAPI.get_option(sid, "ascii_punct") == true,
+           "app_options: switching Terminal -> MacVim keeps no_inline=true and sets vim_mode=true")
+
+    ctrl.deactivateServer(clientMacVim)
+    ctrl.activateServer(clientChrome)
+    expect(rimeAPI.get_option(sid, "no_inline") == false && rimeAPI.get_option(sid, "vim_mode") == false &&
+           rimeAPI.get_option(sid, "inline") == true && rimeAPI.get_option(sid, "soft_cursor") == false &&
+           rimeAPI.get_option(sid, "ascii_punct") == true,
+           "app_options: switching MacVim -> Chrome resets no_inline/vim_mode and applies inline=true")
+
+    ctrl.deactivateServer(clientChrome)
+    ctrl.activateServer(clientNotes)
+    expect(rimeAPI.get_option(sid, "no_inline") == false && rimeAPI.get_option(sid, "vim_mode") == false &&
+           rimeAPI.get_option(sid, "inline") == false && rimeAPI.get_option(sid, "soft_cursor") == false &&
+           rimeAPI.get_option(sid, "ascii_punct") == true,
+           "app_options: switching Chrome -> Notes (no app_options) resets inline=false while preserving ascii_punct")
+    ctrl.deactivateServer(clientNotes)
+
+    // hasSchemaStyleOverride: skip redundant theme rebuild when schema lacks style:, rebuild on overlay and restore on return
+    let panelView = Mirror(reflecting: panel).children.first { $0.label == "view" }?.value as? SquirrelView
+    let themeBefore = panelView?.lightTheme
+    delegate.loadSettings(for: "rime_ice")
+    expect(panelView?.lightTheme === themeBefore,
+           "hasSchemaStyleOverride: schema without style: skips redundant SquirrelTheme rebuild")
+    delegate.loadSettings(for: "test_overlay")
+    expect(panelView?.lightTheme !== themeBefore && panelView?.lightTheme.cornerRadius == 9.0,
+           "hasSchemaStyleOverride: schema with style: applies overlay SquirrelTheme")
+    delegate.loadSettings(for: "rime_ice")
+    expect(panelView?.lightTheme.cornerRadius == 7.5,
+           "hasSchemaStyleOverride: switching back to non-style schema restores base SquirrelTheme")
+
+    // parseSyncDir + syncCustomDictsBackup isolated unit test
+    let sampleYAML = """
+    # sync_dir: "/ignored/comment"
+    installation_id: "test-id"
+    sync_dir: "/tmp/我的云端硬盘/RimeSync"
+    """
+    expect(SquirrelApplicationDelegate.parseSyncDir(fromInstallationYAML: sampleYAML) == "/tmp/我的云端硬盘/RimeSync",
+           "syncCustomDictsBackup: parseSyncDir parses quoted Unicode path and skips comments")
+    let fm = FileManager.default
+    let tmpSyncRoot = SquirrelApp.logDir.appendingPathComponent("backup_unit_test", isDirectory: true)
+    let tmpUserDir = tmpSyncRoot.appendingPathComponent("user", isDirectory: true)
+    let tmpDriveDir = tmpSyncRoot.appendingPathComponent("drive", isDirectory: true)
+    try? fm.createDirectory(at: tmpUserDir.appendingPathComponent("cn_dicts"), withIntermediateDirectories: true)
+    try? fm.createDirectory(at: tmpUserDir.appendingPathComponent("en_dicts"), withIntermediateDirectories: true)
+    try? fm.createDirectory(at: tmpDriveDir, withIntermediateDirectories: true)
+    try? "sync_dir: \"\(tmpDriveDir.path)\"\n".write(to: tmpUserDir.appendingPathComponent("installation.yaml"), atomically: true, encoding: .utf8)
+    let sampleDict = tmpUserDir.appendingPathComponent("cn_dicts/domain_tech_vp.dict.yaml")
+    let sampleCnEn = tmpUserDir.appendingPathComponent("en_dicts/cn_en.txt")
+    try? "v1".write(to: sampleDict, atomically: true, encoding: .utf8)
+    try? "cn_en_v1".write(to: sampleCnEn, atomically: true, encoding: .utf8)
+    let firstCopied = SquirrelApplicationDelegate.syncCustomDictsBackup(userDir: tmpUserDir)
+    let secondCopied = SquirrelApplicationDelegate.syncCustomDictsBackup(userDir: tmpUserDir)
+    try? "v2".write(to: sampleDict, atomically: true, encoding: .utf8)
+    let thirdCopied = SquirrelApplicationDelegate.syncCustomDictsBackup(userDir: tmpUserDir)
+    let backedUpText = try? String(contentsOf: tmpDriveDir.appendingPathComponent("custom_dicts_backup/cn_dicts/domain_tech_vp.dict.yaml"), encoding: .utf8)
+    expect(firstCopied == 2 && secondCopied == 0 && thirdCopied == 1 && backedUpText == "v2",
+           "syncCustomDictsBackup: copies missing (\(firstCopied)), skips identical (\(secondCopied)), atomically updates modified (\(thirdCopied))")
+    try? fm.removeItem(at: tmpSyncRoot)
   }
 
   print("SWIFT_UNIT_SUMMARY passed=\(passed) failed=\(failed)")
@@ -1267,6 +1556,41 @@ int main(int argc, char **argv) {
     if (sl.str && sl.length == 2 && strncmp(sl.str, ".,", 2) == 0) g_pass++;
     else { g_fail++; fprintf(stderr, "  [FAIL] base/ascii_punct-label: got '%.*s'\n", (int)sl.length, sl.str ? sl.str : ""); }
   }
+
+  // full_shape=true Chinese punctuation mappings for ,.?!()[]"' (zero missing punctuation mapping warnings)
+  {
+    const struct { char key; const char *expected; bool is_menu_cand; } fs_cases[] = {
+      { ',', "，", false },
+      { '.', "。", false },
+      { '?', "？", false },
+      { '!', "！", false },
+      { '(', "（", false },
+      { ')', "）", false },
+      { '[', "「", true },
+      { ']', "」", true },
+      { '"', "“", false },
+      { '\'', "‘", false },
+    };
+    for (size_t i = 0; i < sizeof(fs_cases) / sizeof(fs_cases[0]); ++i) {
+      reset_session(sid);
+      api->set_option(sid, "full_shape", True);
+      char out[64] = {0};
+      api->process_key(sid, (unsigned char)fs_cases[i].key, 0);
+      consume_commit(sid, out, sizeof(out));
+      if (fs_cases[i].is_menu_cand && out[0] == '\0') {
+        RIME_STRUCT(RimeContext, ctx);
+        if (api->get_context(sid, &ctx)) {
+          if (ctx.menu.num_candidates > 0 && ctx.menu.candidates) {
+            strncpy(out, ctx.menu.candidates[0].text, sizeof(out) - 1);
+          }
+          api->free_context(&ctx);
+        }
+      }
+      if (strcmp(out, fs_cases[i].expected) == 0) g_pass++;
+      else { g_fail++; fprintf(stderr, "  [FAIL] base/full_shape-'%c': expected='%s' got='%s'\n", fs_cases[i].key, fs_cases[i].expected, out); }
+      api->clear_composition(sid);
+    }
+  }
   printf("  [INFO] Base typing suite: %d/%d passed\n",
          (g_pass + g_fail - base_start) - (g_fail - base_fail0), (g_pass + g_fail - base_start));
 
@@ -1324,6 +1648,15 @@ int main(int argc, char **argv) {
   check_top1(sid, "gaoqingfangda", "高清放大", "domain/AIGC-CN");
   check_top1(sid, "jueseyizhixing", "角色一致性", "domain/AIGC-CN");
   check_top1(sid, "yunjingkongzhi", "运镜控制", "domain/AIGC-CN");
+  // Polyphones & newly added CN domain terms (cn_dicts/domain_tech_vp.dict.yaml)
+  check_top1(sid, "jiamaquxian", "伽马曲线", "domain/CN-polyphone");
+  check_top1(sid, "gamaquxian", "伽马曲线", "domain/CN-polyphone");
+  check_top1(sid, "jiaowaixuhua", "焦外虚化", "domain/CN-new");
+  check_top1(sid, "tiaoseshi", "调色师", "domain/CN-new");
+  check_top1(sid, "hechengshi", "合成师", "domain/CN-new");
+  check_top1(sid, "xingliuhuabu", "星流画布", "domain/CN-new");
+  check_top1(sid, "huipian", "灰片", "domain/CN-new");
+  check_top1(sid, "kouxiang", "抠像", "domain/CN-new");
 
   // English technical domain terms (en_dicts/en_domain.dict.yaml / melt_eng)
   check_top1(sid, "langchain", "LangChain", "domain/en-AI");
@@ -1362,6 +1695,57 @@ int main(int argc, char **argv) {
   check_top1(sid, "opentelemetry", "OpenTelemetry", "domain/en-IT");
   check_in_topN(sid, "transformer", "Transformer", 5, "domain/en-AI-top5");
   check_in_topN(sid, "nanite", "Nanite", 5, "domain/en-UE-top5");
+  // Brand spellings & en_ext fidelity
+  check_top1(sid, "ffmpeg", "FFmpeg", "domain/brand");
+  check_top1(sid, "eslint", "ESLint", "domain/brand");
+  check_top1(sid, "nextjs", "Next.js", "domain/brand");
+  check_top1(sid, "nodejs", "Node.js", "domain/brand");
+  check_top1(sid, "threejs", "Three.js", "domain/brand");
+  check_top1(sid, "librime", "librime", "domain/brand");
+  check_top1(sid, "openwebui", "Open WebUI", "domain/brand");
+  check_top1(sid, "claudecode", "Claude Code", "domain/brand");
+  check_top1(sid, "llama", "LLaMA", "domain/brand");
+  check_top1(sid, "sqlx", "SQLx", "domain/brand");
+  check_top1(sid, "eza", "eza", "domain/brand");
+  check_top1(sid, "httpie", "HTTPie", "domain/brand");
+  check_top1(sid, "izotope", "iZotope", "domain/brand");
+  check_top1(sid, "flyio", "Fly.io", "domain/brand");
+  check_top1(sid, "frameio", "Frame.io", "domain/brand");
+  check_top1(sid, "veedio", "Veed.io", "domain/brand");
+  check_top1(sid, "boltnew", "Bolt.new", "domain/brand");
+  check_top1(sid, "babylonjs", "Babylon.js", "domain/brand");
+  check_top1(sid, "nvim", "nvim", "domain/brand-case");
+  check_top1(sid, "pnpm", "pnpm", "domain/brand-case");
+  check_top1(sid, "tmux", "tmux", "domain/brand-case");
+  check_top1(sid, "uv", "UV", "domain/brand-case");
+  // Generic English lowercase protection
+  check_top1(sid, "skills", "skills", "domain/generic-lower");
+  check_top1(sid, "attention", "attention", "domain/generic-lower");
+  check_top1(sid, "together", "together", "domain/generic-lower");
+  check_top1(sid, "weights", "weights", "domain/generic-lower");
+  check_top1(sid, "benchmark", "benchmark", "domain/generic-lower");
+  check_top1(sid, "render", "render", "domain/generic-lower");
+  check_top1(sid, "bridge", "bridge", "domain/generic-lower");
+  check_top1(sid, "gin", "gin", "domain/generic-lower");
+  check_top1(sid, "roe", "roe", "domain/generic-lower");
+  // Capitalized tool defaults
+  check_top1(sid, "linear", "Linear", "domain/tool-cap");
+  check_top1(sid, "cursor", "Cursor", "domain/tool-cap");
+  check_top1(sid, "blender", "Blender", "domain/tool-cap");
+  check_top1(sid, "docker", "Docker", "domain/tool-cap");
+  check_top1(sid, "rust", "Rust", "domain/tool-cap");
+  check_top1(sid, "swift", "Swift", "domain/tool-cap");
+  check_top1(sid, "vite", "Vite", "domain/tool-cap");
+  check_top1(sid, "synthesia", "Synthesia", "domain/tool-cap");
+  // Newly added English domain terms (en_domain.dict.yaml)
+  check_top1(sid, "gaussiansplatting", "GaussianSplatting", "domain/en-new");
+  check_top1(sid, "agentsdk", "AgentSDK", "domain/en-new");
+  check_top1(sid, "llamacpp", "LlamaCpp", "domain/en-new");
+  check_top1(sid, "gstreamer", "GStreamer", "domain/en-new");
+  check_top1(sid, "sonyvenice", "SonyVenice", "domain/en-new");
+  check_top1(sid, "leitz", "Leitz", "domain/en-new");
+  check_top1(sid, "angenieux", "Angenieux", "domain/en-new");
+  check_top1(sid, "wecom", "WeCom", "domain/en-new");
 
   // English prefix completion (melt_eng/enable_completion: true)
   check_top1(sid, "gith", "GitHub", "domain/en-completion");
@@ -1405,10 +1789,12 @@ int main(int argc, char **argv) {
   check_top1(sid, "luttiaose", "LUT调色", "domain/cn_en");
   check_top1(sid, "hdrshuchu", "HDR输出", "domain/cn_en");
   check_top1(sid, "apijiekou", "API接口", "domain/cn_en");
+  check_top1(sid, "apimiyue", "API密钥", "domain/cn_en-polyphone");
+  check_top1(sid, "sshmiyue", "SSH密钥", "domain/cn_en-polyphone");
   check_top1(sid, "sqlchaxun", "SQL查询", "domain/cn_en");
   check_top1(sid, "dockerrongqi", "Docker容器", "domain/cn_en");
 
-  // Clash-free short acronyms (custom_phrase.txt)
+  // Clash-free short acronyms & shadowed tech terms (custom_phrase.txt + melt_eng)
   check_top1(sid, "cpu", "CPU", "domain/acronym");
   check_top1(sid, "gpu", "GPU", "domain/acronym");
   check_top1(sid, "rag", "RAG", "domain/acronym");
@@ -1432,6 +1818,29 @@ int main(int argc, char **argv) {
   check_top1(sid, "livelink", "LiveLink", "domain/acronym");
   check_top1(sid, "grpc", "gRPC", "domain/acronym");
   check_top1(sid, "docker", "Docker", "domain/acronym");
+  check_top1(sid, "sglang", "SGLang", "domain/custom-new");
+  check_top1(sid, "flux", "Flux", "domain/custom-new");
+  check_top1(sid, "coze", "Coze", "domain/custom-new");
+  check_top1(sid, "helm", "Helm", "domain/custom-new");
+  check_top1(sid, "gptq", "GPTQ", "domain/custom-new");
+  check_top1(sid, "tmap", "TMap", "domain/custom-new");
+  check_top1(sid, "glsl", "GLSL", "domain/custom-new");
+  check_top1(sid, "fsdp", "FSDP", "domain/custom-new");
+  check_top1(sid, "hdri", "HDRI", "domain/custom-new");
+  check_top1(sid, "rlaif", "RLAIF", "domain/custom-new");
+  check_top1(sid, "wandb", "WandB", "domain/custom-new");
+  check_top1(sid, "luma", "Luma", "domain/custom-new");
+  check_top1(sid, "clip", "CLIP", "domain/custom-new");
+  check_top1(sid, "nats", "NATS", "domain/custom-new");
+  check_top1(sid, "saml", "SAML", "domain/custom-new");
+  check_top1(sid, "ssao", "SSAO", "domain/custom-new");
+  check_top1(sid, "gtao", "GTAO", "domain/custom-new");
+  check_top1(sid, "atem", "ATEM", "domain/custom-new");
+  check_top1(sid, "mypy", "MyPy", "domain/custom-new");
+  check_top1(sid, "sdxl", "SDXL", "domain/custom-new");
+  check_top1(sid, "dlss", "DLSS", "domain/custom-new");
+  check_top1(sid, "hsv", "HSV", "domain/custom-kept");
+  check_top1(sid, "hs", "还是", "no-hijack/hsv-guard");
 
   // High-frequency Chinese syllables & initials must NEVER be hijacked
   check_top1(sid, "ai", "爱", "no-hijack");
@@ -1471,6 +1880,14 @@ int main(int argc, char **argv) {
   check_in_topN(sid, "miaohua", "秒画", 5, "no-hijack/AIGC-miaohua-top5");
   check_top1(sid, "falai", "发来", "no-hijack/AIGC-homophone");
   check_in_topN(sid, "falai", "FalAI", 5, "no-hijack/AIGC-falai-top5");
+  check_top1(sid, "hunyuan", "浑圆", "no-hijack/homophone-hunyuan");
+  check_in_topN(sid, "hunyuan", "混元", 5, "no-hijack/hunyuan-top5");
+  check_top1(sid, "wanxiang", "万象", "no-hijack/homophone-wanxiang");
+  check_in_topN(sid, "wanxiang", "万相", 5, "no-hijack/wanxiang-top5");
+  check_top1(sid, "kongjing", "孔径", "no-hijack/homophone-kongjing");
+  check_in_topN(sid, "kongjing", "空镜", 5, "no-hijack/kongjing-top5");
+  check_top1(sid, "buzhen", "不振", "no-hijack/homophone-buzhen");
+  check_in_topN(sid, "buzhen", "补帧", 5, "no-hijack/buzhen-top5");
   printf("  [INFO] Domain & no-hijack suite: %d/%d passed\n",
          (g_pass + g_fail - dom_start) - (g_fail - dom_fail0), (g_pass + g_fail - dom_start));
 
@@ -1602,8 +2019,79 @@ int main(int argc, char **argv) {
   check_rank(sid, "deep", 2, "DeepSeek", "melt-learn/persist-deep-2");
   check_rank(sid, "meta", 3, "MetaHuman", "melt-learn/persist-meta-3");
   check_rank(sid, "magni", 1, "Magnific", "melt-learn/persist-magni-1");
+
+  // 1-3 char learning guard (disable_user_dict_for_patterns: ["^.{1,3}$"]):
+  // 10x commits of ComfyUI / Higgsfield / Antigravity must NOT hijack 2-3 char codes co / hig / ant
+  for (int rep = 0; rep < 10; ++rep) {
+    check_commit_top1(sid, "comfyui", "ComfyUI", "melt-learn/guard-commit-ComfyUI");
+    check_commit_top1(sid, "higgsfield", "Higgsfield", "melt-learn/guard-commit-Higgsfield");
+    check_commit_top1(sid, "antigravity", "Antigravity", "melt-learn/guard-commit-Antigravity");
+  }
+  check_rank(sid, "co", 1, "cod", "melt-learn/guard-co-1");
+  check_not_in_topN(sid, "co", "ComfyUI", 5, "melt-learn/guard-co-no-ComfyUI");
+  check_rank(sid, "hig", 1, "high", "melt-learn/guard-hig-1");
+  check_not_in_topN(sid, "hig", "Higgsfield", 5, "melt-learn/guard-hig-no-Higgsfield");
+  check_rank(sid, "ant", 1, "案头", "melt-learn/guard-ant-1");
+  check_not_in_topN(sid, "ant", "Antigravity", 5, "melt-learn/guard-ant-no-Antigravity");
+  // 4+ char learning still works
+  check_rank(sid, "comfy", 1, "ComfyUI", "melt-learn/guard-comfy-4plus");
+  check_rank(sid, "higgs", 1, "Higgsfield", "melt-learn/guard-higgs-4plus");
+  check_rank(sid, "anti", 2, "Antigravity", "melt-learn/guard-anti-4plus");
+
+  // Control+Shift+BackSpace (delete_candidate) removes learned Magnific from melt_eng.userdb and persists
+  {
+    reset_session(sid);
+    for (const char *p = "magni"; *p; ++p) api->process_key(sid, *p, 0);
+    Bool del_handled = api->process_key(sid, XK_BackSpace, kControlMask | kShiftMask);
+    if (del_handled) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] melt-learn/delete_candidate: Ctrl+Shift+BackSpace not handled\n"); }
+    api->clear_composition(sid);
+    check_rank(sid, "magni", 1, "magnify", "melt-learn/after-delete-magni-1");
+    check_rank(sid, "magni", 2, "Magnific", "melt-learn/after-delete-magni-2");
+
+    // Verify deletion persists across finalize() + initialize(NULL)
+    api->destroy_session(sid);
+    api->finalize();
+    api->initialize(NULL);
+    sid = api->create_session();
+    api->select_schema(sid, "rime_ice");
+    check_rank(sid, "magni", 1, "magnify", "melt-learn/persist-delete-magni-1");
+    check_rank(sid, "magni", 2, "Magnific", "melt-learn/persist-delete-magni-2");
+  }
   printf("  [INFO] melt_eng learning suite: %d/%d passed\n",
          (g_pass + g_fail - learn_start) - (g_fail - learn_fail0), (g_pass + g_fail - learn_start));
+
+  // --- F. Switcher save_options & New-Session Reset (traditionalization=0, full_shape=0, ascii_punct persisted) ---
+  {
+    int sw_start = g_pass + g_fail;
+    int sw_fail0 = g_fail;
+    api->destroy_session(sid);
+    sid = api->create_session();
+    api->select_schema(sid, "rime_ice");
+    const int sw_keys[] = { '3', '4', '5' };
+    for (int i = 0; i < 3; ++i) {
+      api->process_key(sid, XK_F4, 0);
+      api->process_key(sid, sw_keys[i], 0);
+    }
+    if (api->get_option(sid, "ascii_punct") && api->get_option(sid, "traditionalization") && api->get_option(sid, "full_shape")) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] switcher/toggle-on: ap=%d tr=%d fs=%d\n", api->get_option(sid, "ascii_punct"), api->get_option(sid, "traditionalization"), api->get_option(sid, "full_shape")); }
+
+    api->destroy_session(sid);
+    sid = api->create_session();
+    api->select_schema(sid, "rime_ice");
+    if (api->get_option(sid, "ascii_punct") && !api->get_option(sid, "traditionalization") && !api->get_option(sid, "full_shape")) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] switcher/new-session: ap=%d tr=%d fs=%d\n", api->get_option(sid, "ascii_punct"), api->get_option(sid, "traditionalization"), api->get_option(sid, "full_shape")); }
+
+    api->destroy_session(sid);
+    api->finalize();
+    api->initialize(NULL);
+    sid = api->create_session();
+    api->select_schema(sid, "rime_ice");
+    if (api->get_option(sid, "ascii_punct") && !api->get_option(sid, "traditionalization") && !api->get_option(sid, "full_shape")) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] switcher/restart-persist: ap=%d tr=%d fs=%d\n", api->get_option(sid, "ascii_punct"), api->get_option(sid, "traditionalization"), api->get_option(sid, "full_shape")); }
+    printf("  [INFO] Switcher save_options/reset suite: %d/%d passed\n",
+           (g_pass + g_fail - sw_start) - (g_fail - sw_fail0), (g_pass + g_fail - sw_start));
+  }
 
   api->destroy_session(sid);
   api->finalize();
@@ -1660,6 +2148,11 @@ CEOF
     else
       pass "Zero grammar load errors in rime.bench logs"
     fi
+    if grep -q "missing punctuation mapping" "$info_log" "$bench_stderr"; then
+      fail "Detected 'missing punctuation mapping' warning in rime.bench logs"
+    else
+      pass "Zero 'missing punctuation mapping' warnings in rime.bench logs"
+    fi
   else
     fail "Missing benchmark log: $info_log"
   fi
@@ -1677,11 +2170,17 @@ run_sync_checks() {
     return
   fi
 
-  local sync_dir
+  local sync_dir install_id
   sync_dir="$(python3 -c '
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r"^\s*sync_dir\s*:\s*[\"\x27]?([^\"\x27\n#]+?)[\"\x27]?\s*$", text, re.M)
+print(m.group(1).strip() if m else "")
+' "$inst_yaml")"
+  install_id="$(python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^\s*installation_id\s*:\s*[\"\x27]?([^\"\x27\n#]+?)[\"\x27]?\s*$", text, re.M)
 print(m.group(1).strip() if m else "")
 ' "$inst_yaml")"
 
@@ -1707,7 +2206,76 @@ print(m.group(1).strip() if m else "")
     fail "Google Drive RimeSync directory is NOT writable: $sync_dir"
   fi
 
+  # Verify Squirrel --sync itself refreshes custom_dicts_backup/ when Squirrel is running
   local backup_root="$sync_dir/custom_dicts_backup"
+  local uid
+  uid="$(id -u)"
+  if pgrep -u "$uid" -x Squirrel >/dev/null 2>&1; then
+    local test_rel="en_dicts/cn_en.txt"
+    local live_src="$RIME_USER_DIR/$test_rel"
+    local live_dst="$backup_root/$test_rel"
+    local saved_copy="$TMP_WORK/cn_en.txt.saved"
+    if [[ -f "$live_dst" ]]; then
+      cp -f "$live_dst" "$saved_copy"
+      rm -f "$live_dst"
+    fi
+    "$INSTALL_APP/Contents/MacOS/Squirrel" --sync
+    local waited=0 refreshed=false
+    while ((waited < 50)); do
+      if [[ -f "$live_dst" ]] && cmp -s "$live_src" "$live_dst"; then
+        refreshed=true
+        break
+      fi
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if [[ "$refreshed" == true ]]; then
+      pass "Live Squirrel --sync refreshed custom_dicts_backup/$test_rel byte-for-byte"
+    else
+      if [[ -f "$saved_copy" && ! -f "$live_dst" ]]; then
+        cp -f "$saved_copy" "$live_dst"
+      fi
+      fail "Live Squirrel --sync did not refresh custom_dicts_backup/$test_rel within 5s"
+    fi
+  else
+    fail "Live Squirrel process not running; cannot verify Squirrel --sync live refresh"
+  fi
+
+  # Verify RimeSync/<installation_id>/ top-level config/phrase files match ~/Library/Rime/ byte-for-byte
+  # (Poll briefly in case the live Squirrel --sync maintenance thread above is still flushing files.)
+  if [[ -n "$install_id" && -d "$sync_dir/$install_id" ]]; then
+    local sync_cfg cfg_ok=false cfg_checked=0 wait_cfg=0
+    while ((wait_cfg < 30)); do
+      cfg_ok=true
+      cfg_checked=0
+      for sync_cfg in default.custom.yaml rime_ice.schema.yaml custom_phrase.txt squirrel.custom.yaml; do
+        local src="$RIME_USER_DIR/$sync_cfg"
+        local dst="$sync_dir/$install_id/$sync_cfg"
+        if [[ -f "$src" && -f "$dst" ]] && cmp -s "$src" "$dst"; then
+          cfg_checked=$((cfg_checked + 1))
+        else
+          cfg_ok=false
+        fi
+      done
+      [[ "$cfg_ok" == true ]] && break
+      sleep 0.1
+      wait_cfg=$((wait_cfg + 1))
+    done
+    if [[ "$cfg_ok" == true ]]; then
+      pass "RimeSync/$install_id/ matches all $cfg_checked top-level config/phrase files byte-for-byte"
+    else
+      for sync_cfg in default.custom.yaml rime_ice.schema.yaml custom_phrase.txt squirrel.custom.yaml; do
+        local src="$RIME_USER_DIR/$sync_cfg"
+        local dst="$sync_dir/$install_id/$sync_cfg"
+        if ! { [[ -f "$src" && -f "$dst" ]] && cmp -s "$src" "$dst"; }; then
+          fail "RimeSync/$install_id/$sync_cfg missing or differs from ~/Library/Rime/$sync_cfg"
+        fi
+      done
+    fi
+  else
+    fail "RimeSync installation directory missing (install_id='$install_id')"
+  fi
+
   local rel backup_ok=true backup_checked=0
   for rel in \
     "cn_dicts/domain_tech_vp.dict.yaml" \

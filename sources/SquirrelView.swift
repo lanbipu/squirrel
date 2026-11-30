@@ -38,7 +38,7 @@ final class SquirrelView: NSView {
   var canPageDown: Bool = false
   var highlightedPreeditRange: NSRange = .empty
   var separatorWidth: CGFloat = 0
-  var shape = CAShapeLayer()
+  let shape = CAShapeLayer()
   var onAppearanceChange: (() -> Void)?
 
   private let panelLayer = SquirrelView.makeShapeLayer()
@@ -53,6 +53,12 @@ final class SquirrelView: NSView {
   private let borderLayer = SquirrelView.makeShapeLayer()
   private let downLayer = SquirrelView.makeShapeLayer()
   private let upLayer = SquirrelView.makeShapeLayer()
+  private lazy var managedLayers: [CALayer] = [
+    shape, panelLayer, panelLayerMask,
+    preeditLayer, preeditLayerMask, highlightedPreeditLayer,
+    candidateLayer, highlightedLayer, highlightedShadowLayer, highlightedShadowMask,
+    borderLayer, downLayer, upLayer
+  ]
 
   private var backgroundHitPath: CGPath?
   private var downPath: CGPath?
@@ -369,12 +375,7 @@ private extension SquirrelView {
 
   func updateLayerContentsScale() {
     let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-    for layer in [
-      shape, panelLayer, panelLayerMask,
-      preeditLayer, preeditLayerMask, highlightedPreeditLayer,
-      candidateLayer, highlightedLayer, highlightedShadowLayer, highlightedShadowMask,
-      borderLayer, downLayer, upLayer
-    ] where layer.contentsScale != scale {
+    for layer in managedLayers where layer.contentsScale != scale {
       layer.contentsScale = scale
     }
   }

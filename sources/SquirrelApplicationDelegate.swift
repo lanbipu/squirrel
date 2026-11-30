@@ -14,6 +14,13 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   static let rimeWikiURL = URL(string: "https://github.com/rime/home/wiki")!
   static let updateNotificationIdentifier = "SquirrelUpdateNotification"
   static let notificationIdentifier = "SquirrelNotification"
+  static let customDictBackupRelativePaths: [String] = [
+    "cn_dicts/domain_tech_vp.dict.yaml",
+    "en_dicts/en_domain.dict.yaml",
+    "en_dicts/en_ext.dict.yaml",
+    "en_dicts/en.dict.yaml",
+    "en_dicts/cn_en.txt"
+  ]
 
   let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   var config: SquirrelConfig?
@@ -22,10 +29,21 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   var showStatusIcon: Bool = true
   var statusItem: NSStatusItem?
   private var loadedSchemaID: String?
+  private var hasSchemaStyleOverride = false
   private var isRimeRunning = false
   private var workspaceObservers: [NSObjectProtocol] = []
   private var distributedObservers: [NSObjectProtocol] = []
+  private let syncBackupQueue = DispatchQueue(label: "im.rime.inputmethod.Squirrel.syncBackup", qos: .utility)
   lazy var updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+  var hasUpdateFeed: Bool {
+    Self.hasUpdateFeed(in: .main)
+  }
+  static func hasUpdateFeed(in bundle: Bundle) -> Bool {
+    guard let feedURL = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String else {
+      return false
+    }
+    return !feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
   var supportsGentleScheduledUpdateReminders: Bool {
     true
   }
@@ -52,7 +70,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   }
 
   func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-    if response.notification.request.identifier == Self.updateNotificationIdentifier && response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+    if hasUpdateFeed &&
+        response.notification.request.identifier == Self.updateNotificationIdentifier &&
+        response.actionIdentifier == UNNotificationDefaultActionIdentifier {
       updateController.updater.checkForUpdates()
     }
 
@@ -70,7 +90,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    _ = updateController
+    if hasUpdateFeed {
+      _ = updateController
+    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -109,6 +131,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func deploy() {
     print("Start maintenance...")
+    panel?.hide()
     self.shutdownRime()
     self.startRime(fullCheck: true)
     self.loadSettings()
@@ -118,6 +141,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     config?.close()
     config = nil
     loadedSchemaID = nil
+    hasSchemaStyleOverride = false
     guard isRimeRunning else { return }
     isRimeRunning = false
     rimeAPI.finalize()
@@ -125,7 +149,95 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func syncUserData() {
     print("Sync user data")
+    panel?.hide()
     _ = rimeAPI.sync_user_data()
+    syncBackupQueue.async {
+      Self.syncCustomDictsBackup()
+    }
+  }
+
+  static func parseSyncDir(fromInstallationYAML yamlText: String) -> String? {
+    for rawLine in yamlText.split(whereSeparator: \.isNewline) {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") {
+        continue
+      }
+      guard trimmed.hasPrefix("sync_dir") else { continue }
+      let afterKey = trimmed.dropFirst("sync_dir".count).drop(while: { $0 == " " || $0 == "\t" })
+      guard afterKey.first == ":" else { continue }
+      var value = afterKey.dropFirst().trimmingCharacters(in: .whitespaces)
+      if value.hasPrefix("\"") {
+        let inner = value.dropFirst()
+        if let endQuote = inner.firstIndex(of: "\"") {
+          value = String(inner[..<endQuote])
+        } else {
+          value = String(inner)
+        }
+      } else if value.hasPrefix("'") {
+        let inner = value.dropFirst()
+        if let endQuote = inner.firstIndex(of: "'") {
+          value = String(inner[..<endQuote])
+        } else {
+          value = String(inner)
+        }
+      } else if let commentRange = value.range(of: " #") ?? value.range(of: "\t#") {
+        value = String(value[..<commentRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+      } else if value.hasPrefix("#") {
+        value = ""
+      }
+      value = value.trimmingCharacters(in: .whitespaces)
+      guard !value.isEmpty else { return nil }
+      return (value as NSString).expandingTildeInPath
+    }
+    return nil
+  }
+
+  @discardableResult
+  static func syncCustomDictsBackup(userDir: URL = SquirrelApp.userDir) -> Int {
+    let fm = FileManager()
+    let instURL = userDir.appendingPathComponent("installation.yaml")
+    guard let yamlText = try? String(contentsOf: instURL, encoding: .utf8),
+          let syncDirPath = parseSyncDir(fromInstallationYAML: yamlText) else {
+      return 0
+    }
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: syncDirPath, isDirectory: &isDir),
+          isDir.boolValue,
+          fm.isWritableFile(atPath: syncDirPath) else {
+      print("Skipping custom_dicts_backup sync (sync_dir unavailable or not writable)")
+      return 0
+    }
+
+    let backupRoot = URL(fileURLWithPath: syncDirPath, isDirectory: true)
+      .appendingPathComponent("custom_dicts_backup", isDirectory: true)
+    var updatedCount = 0
+    for rel in customDictBackupRelativePaths {
+      let srcURL = userDir.appendingPathComponent(rel)
+      let srcPath = srcURL.path(percentEncoded: false)
+      guard fm.fileExists(atPath: srcPath) else { continue }
+      let dstURL = backupRoot.appendingPathComponent(rel)
+      let dstPath = dstURL.path(percentEncoded: false)
+      if fm.fileExists(atPath: dstPath) && fm.contentsEqual(atPath: srcPath, andPath: dstPath) {
+        continue
+      }
+      let dstDir = dstURL.deletingLastPathComponent()
+      let tempURL = dstDir.appendingPathComponent(".\(dstURL.lastPathComponent).tmp.\(UUID().uuidString)")
+      do {
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        let data = try Data(contentsOf: srcURL)
+        try data.write(to: tempURL, options: [])
+        if fm.fileExists(atPath: dstPath) {
+          _ = try fm.replaceItemAt(dstURL, withItemAt: tempURL)
+        } else {
+          try fm.moveItem(at: tempURL, to: dstURL)
+        }
+        updatedCount += 1
+      } catch {
+        try? fm.removeItem(at: tempURL)
+        print("Failed to mirror \(rel) to custom_dicts_backup: \(error.localizedDescription)")
+      }
+    }
+    return updatedCount
   }
 
   func openLogFolder() {
@@ -137,6 +249,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   }
 
   func checkForUpdates() {
+    guard hasUpdateFeed else {
+      print("Update feed disabled; skipping update check")
+      return
+    }
     if updateController.updater.canCheckForUpdates {
       print("Checking for updates")
       updateController.updater.checkForUpdates()
@@ -221,6 +337,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func loadSettings() {
     loadedSchemaID = nil
+    hasSchemaStyleOverride = false
     config = SquirrelConfig()
     guard let config = config, config.openBaseConfig() else {
       refreshStatusItem()
@@ -247,9 +364,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     if schema.open(schemaID: schemaID, baseConfig: config) && schema.has(section: "style") {
       panel.load(config: schema, forDarkMode: false)
       panel.load(config: schema, forDarkMode: true)
-    } else {
+      hasSchemaStyleOverride = true
+    } else if hasSchemaStyleOverride {
       panel.load(config: config, forDarkMode: false)
       panel.load(config: config, forDarkMode: true)
+      hasSchemaStyleOverride = false
     }
     schema.close()
     loadedSchemaID = schemaID
@@ -295,22 +414,22 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
     let notifCenter = DistributedNotificationCenter.default()
     distributedObservers.append(
-      notifCenter.addObserver(forName: .init("SquirrelReloadNotification"), object: nil, queue: nil) { [weak self] notification in
+      notifCenter.addObserver(forName: .init("SquirrelReloadNotification"), object: nil, queue: .main) { [weak self] notification in
         self?.rimeNeedsReload(notification)
       }
     )
     distributedObservers.append(
-      notifCenter.addObserver(forName: .init("SquirrelSyncNotification"), object: nil, queue: nil) { [weak self] notification in
+      notifCenter.addObserver(forName: .init("SquirrelSyncNotification"), object: nil, queue: .main) { [weak self] notification in
         self?.rimeNeedsSync(notification)
       }
     )
     distributedObservers.append(
-      notifCenter.addObserver(forName: .init("SquirrelToggleASCIIModeNotification"), object: nil, queue: nil) { [weak self] notification in
+      notifCenter.addObserver(forName: .init("SquirrelToggleASCIIModeNotification"), object: nil, queue: .main) { [weak self] notification in
         self?.rimeToggleASCIIMode(notification)
       }
     )
     distributedObservers.append(
-      notifCenter.addObserver(forName: .init("SquirrelGetASCIIModeNotification"), object: nil, queue: nil) { [weak self] notification in
+      notifCenter.addObserver(forName: .init("SquirrelGetASCIIModeNotification"), object: nil, queue: .main) { [weak self] notification in
         self?.rimeGetASCIIMode(notification)
       }
     )

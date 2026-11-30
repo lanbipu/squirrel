@@ -24,6 +24,8 @@ final class SquirrelInputController: IMKInputController {
   private var inlineCandidate = false
   private var syncedLinear: Bool?
   private var syncedVertical: Bool?
+  private var syncedSoftCursor: Bool?
+  private var appliedAppOptionDefaults: [String: Bool] = [:]
   private var chordKeyCodes: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
   private var chordModifiers: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
   private var chordKeyCount: Int = 0
@@ -53,14 +55,7 @@ final class SquirrelInputController: IMKInputController {
       }
     }
 
-    let currentClientObject = self.client as AnyObject?
-    if currentClientObject !== lastClientObject || currentApp.isEmpty {
-      lastClientObject = currentClientObject
-      if let app = self.client?.bundleIdentifier(), currentApp != app {
-        currentApp = app
-        updateAppOptions()
-      }
-    }
+    syncClientAppIfNeeded()
 
     if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController !== self {
       panel.inputController = self
@@ -127,7 +122,14 @@ final class SquirrelInputController: IMKInputController {
       if rimeKeycode != 0 && rimeKeycode != UInt32(XK_VoidSymbol) {
         let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
         handled = processKey(rimeKeycode, modifiers: rimeModifiers)
-        rimeUpdate()
+        let panel = NSApp.squirrelAppDelegate.panel
+        let isIdleUnhandled = !handled && preedit.isEmpty &&
+          !(panel?.isVisible ?? false) &&
+          !(panel?.hasPendingStatusMessage ?? false) &&
+          pendingReservedComments.isEmpty
+        if !isIdleUnhandled {
+          rimeUpdate()
+        }
       }
 
     default:
@@ -184,6 +186,16 @@ final class SquirrelInputController: IMKInputController {
     return String.Index(idx, within: string) ?? string.startIndex
   }
 
+  static func modifierFlags(from cgFlags: CGEventFlags) -> NSEvent.ModifierFlags {
+    var flags: NSEvent.ModifierFlags = []
+    if cgFlags.contains(.maskAlphaShift) { flags.insert(.capsLock) }
+    if cgFlags.contains(.maskShift) { flags.insert(.shift) }
+    if cgFlags.contains(.maskControl) { flags.insert(.control) }
+    if cgFlags.contains(.maskAlternate) { flags.insert(.option) }
+    if cgFlags.contains(.maskCommand) { flags.insert(.command) }
+    return flags
+  }
+
   override func recognizedEvents(_ sender: Any!) -> Int {
     return Int(NSEvent.EventTypeMask.Element(arrayLiteral: .keyDown, .flagsChanged).rawValue)
   }
@@ -203,14 +215,12 @@ final class SquirrelInputController: IMKInputController {
     }
     // Activation delivers no flagsChanged event, and NSEvent.modifierFlags
     // only reflects this process's own event stream, so lastModifiers may
-    // disagree with the actual Caps Lock state by now. Seed it from the
-    // session-wide hardware state; otherwise the next Caps Lock press can
-    // compare equal to the stale lastModifiers and be dropped by the
-    // early-return in handle().
-    if CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift) {
-      lastModifiers.insert(.capsLock)
-    } else {
-      lastModifiers.remove(.capsLock)
+    // disagree with the actual hardware modifier state by now. Seed all 5
+    // modifiers from the session-wide hardware state so subsequent transitions
+    // neither drop real presses/releases nor emit phantom ones.
+    lastModifiers = Self.modifierFlags(from: CGEventSource.flagsState(.combinedSessionState))
+    if session != 0 && rimeAPI.find_session(session) {
+      syncClientAppIfNeeded()
     }
     preedit = ""
     selRange = NSRange(location: 0, length: 0)
@@ -258,6 +268,7 @@ final class SquirrelInputController: IMKInputController {
     }
     client = nil
     lastClientObject = nil
+    lastModifiers = []
     specialCommentIndices = [:]
     pendingReservedComments.removeAll()
   }
@@ -296,8 +307,6 @@ final class SquirrelInputController: IMKInputController {
     setting.target = self
     let wiki = NSMenuItem(title: NSLocalizedString("Rime Wiki...", comment: "Menu item"), action: #selector(openWiki), keyEquivalent: "")
     wiki.target = self
-    let update = NSMenuItem(title: NSLocalizedString("Check for updates...", comment: "Menu item"), action: #selector(checkForUpdates), keyEquivalent: "")
-    update.target = self
 
     let menu = NSMenu()
     menu.addItem(deploy)
@@ -305,7 +314,11 @@ final class SquirrelInputController: IMKInputController {
     menu.addItem(logDir)
     menu.addItem(setting)
     menu.addItem(wiki)
-    menu.addItem(update)
+    if NSApp.squirrelAppDelegate.hasUpdateFeed {
+      let update = NSMenuItem(title: NSLocalizedString("Check for updates...", comment: "Menu item"), action: #selector(checkForUpdates), keyEquivalent: "")
+      update.target = self
+      menu.addItem(update)
+    }
 
     return menu
   }
@@ -432,6 +445,8 @@ private extension SquirrelInputController {
     schemaId = ""
     syncedLinear = nil
     syncedVertical = nil
+    syncedSoftCursor = nil
+    appliedAppOptionDefaults.removeAll()
     specialCommentIndices = [:]
     pendingReservedComments.removeAll()
 
@@ -440,12 +455,35 @@ private extension SquirrelInputController {
     }
   }
 
-  func updateAppOptions() {
-    if currentApp == "" {
-      return
+  func syncClientAppIfNeeded() {
+    let currentClientObject = self.client as AnyObject?
+    if currentClientObject !== lastClientObject || currentApp.isEmpty {
+      lastClientObject = currentClientObject
+      if let app = self.client?.bundleIdentifier(), currentApp != app {
+        currentApp = app
+        updateAppOptions()
+      }
     }
-    if let appOptions = NSApp.squirrelAppDelegate.config?.getAppOptions(currentApp) {
-      for (key, value) in appOptions {
+  }
+
+  func updateAppOptions() {
+    guard !currentApp.isEmpty, session != 0 else { return }
+    let appOptions = NSApp.squirrelAppDelegate.config?.getAppOptions(currentApp) ?? [:]
+
+    // Restore any previously overridden app-option keys not present for the new app.
+    for (key, previousValue) in appliedAppOptionDefaults where appOptions[key] == nil {
+      if rimeAPI.get_option(session, key) != previousValue {
+        print("reset app option: \(key) = \(previousValue)")
+        rimeAPI.set_option(session, key, previousValue)
+      }
+      appliedAppOptionDefaults.removeValue(forKey: key)
+    }
+
+    for (key, value) in appOptions {
+      if appliedAppOptionDefaults[key] == nil {
+        appliedAppOptionDefaults[key] = rimeAPI.get_option(session, key)
+      }
+      if rimeAPI.get_option(session, key) != value {
         print("set app option: \(key) = \(value)")
         rimeAPI.set_option(session, key, value)
       }
@@ -463,7 +501,11 @@ private extension SquirrelInputController {
     let noInline = rimeAPI.get_option(session, "no_inline")
     inlinePreedit = (panel.inlinePreedit && !noInline) || rimeAPI.get_option(session, "inline")
     inlineCandidate = panel.inlineCandidate && !noInline
-    rimeAPI.set_option(session, "soft_cursor", !inlinePreedit)
+    let softCursor = !inlinePreedit
+    if syncedSoftCursor != softCursor {
+      syncedSoftCursor = softCursor
+      rimeAPI.set_option(session, "soft_cursor", softCursor)
+    }
   }
 
   func syncLayoutOptions() {

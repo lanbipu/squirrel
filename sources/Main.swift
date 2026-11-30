@@ -40,6 +40,7 @@ struct SquirrelApp {
           runningSquirrels.forEach { $0.terminate() }
           return true
         case "--reload":
+          warnIfNotRunning(action: "--reload")
           // Squirrel is a background app, and AppKit suspends distributed-notification delivery to inactive apps;
           // deliverImmediately is required for these notifications to reach Squirrel while it stays in the background
           DistributedNotificationCenter.default().postNotificationName(.init("SquirrelReloadNotification"), object: nil, userInfo: nil, deliverImmediately: true)
@@ -84,6 +85,7 @@ struct SquirrelApp {
           rimeAPI.finalize()
           return true
         case "--sync":
+          warnIfNotRunning(action: "--sync")
           DistributedNotificationCenter.default().postNotificationName(.init("SquirrelSyncNotification"), object: nil, userInfo: nil, deliverImmediately: true)
           return true
         case "--ascii":
@@ -161,6 +163,16 @@ struct SquirrelApp {
       delegate.shutdownRime()
     }
     return
+  }
+
+  private static func warnIfNotRunning(action: String) {
+    guard let bundleId = Bundle.main.bundleIdentifier else { return }
+    let currentPID = ProcessInfo.processInfo.processIdentifier
+    let runningSquirrels = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+      .filter { $0.processIdentifier != currentPID }
+    if runningSquirrels.isEmpty {
+      fputs("Warning: no running Squirrel instance found; \(action) notification may not be received.\n", stderr)
+    }
   }
 
   static let helpDoc = """

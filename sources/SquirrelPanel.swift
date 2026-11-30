@@ -65,6 +65,7 @@ final class SquirrelPanel: NSPanel {
     self.backgroundColor = .clear
     back.wantsLayer = true
     back.layer?.mask = view.shape
+    back.isHidden = true
     let contentView = NSView()
     contentView.addSubview(back)
     contentView.addSubview(view)
@@ -281,10 +282,8 @@ final class SquirrelPanel: NSPanel {
         ""
       }
 
-      let rawCandidate = candidates[i]
-      let candidate = rawCandidate.isEmpty ? "" : rawCandidate.precomposedStringWithCanonicalMapping
-      let rawComment = comments[i]
-      let comment = rawComment.isEmpty ? "" : rawComment.precomposedStringWithCanonicalMapping
+      let candidate = normalizedNFC(candidates[i])
+      let comment = normalizedNFC(comments[i])
 
       // Apply semantic accent/warning colors only for non-highlighted rows
       if !comment.isEmpty && hasSpecialComments && !isHighlighted, let specialCommentIndices {
@@ -419,6 +418,7 @@ private extension SquirrelPanel {
 
   func currentScreen() {
     screenRect = NSScreen.main?.frame ?? NSScreen.screens.first?.frame ?? .zero
+    guard position != .zero else { return }
     if let screen = NSScreen.screens.first(where: { $0.frame.contains(position.origin) }) {
       screenRect = screen.frame
     } else if let screen = NSScreen.screens.first(where: { $0.frame.intersects(position) }) {
@@ -677,12 +677,12 @@ private extension SquirrelPanel {
       alpha: theme.alpha
     )
     let shouldInvalidateShadow = !wasVisible || lastShadowSignature != shadowSignature
+    view.displayIfNeeded()
+    orderFront(nil)
     if shouldInvalidateShadow {
-      displayIfNeeded()
       invalidateShadow()
       lastShadowSignature = shadowSignature
     }
-    orderFront(nil)
     // voila!
   }
 
@@ -709,6 +709,13 @@ private extension SquirrelPanel {
     statusTimer = Timer.scheduledTimer(withTimeInterval: SquirrelTheme.showStatusDuration, repeats: false) { [weak self] _ in
       self?.hide()
     }
+  }
+
+  func normalizedNFC(_ string: String) -> String {
+    if string.isEmpty || string.allSatisfy(\.isASCII) {
+      return string
+    }
+    return string.precomposedStringWithCanonicalMapping
   }
 
   func preventLineBreaks(in text: NSMutableAttributedString) {
