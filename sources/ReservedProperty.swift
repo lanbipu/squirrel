@@ -19,15 +19,14 @@ struct ReservedPropertyValue {
 
   static let defaultField = "value"
 
-  static let empty = ReservedPropertyValue(fields: [:])
-
   static func parse(_ raw: String) throws(ReservedPropertyError) -> ReservedPropertyValue {
     guard !raw.isEmpty else { throw .emptyInput }
     if !raw.contains("=") {
       return ReservedPropertyValue(fields: [defaultField: raw])
     }
-    // URLComponents needs a scheme-less URL with a leading "?".
-    if let queryItems = URLComponents(string: "?\(raw)")?.queryItems {
+    // URLComponents needs a scheme-less URL with a leading "?", and "#" would start a fragment.
+    let escaped = raw.replacingOccurrences(of: "#", with: "%23")
+    if let queryItems = URLComponents(string: "?\(escaped)")?.queryItems {
       let pairs = queryItems.map { ($0.name, $0.value ?? "") }
       let dict = Dictionary(pairs, uniquingKeysWith: { _, new in new })
       return ReservedPropertyValue(fields: dict)

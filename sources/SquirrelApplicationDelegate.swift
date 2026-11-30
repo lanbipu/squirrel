@@ -21,7 +21,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   var enableNotifications = false
   var showStatusIcon: Bool = true
   var statusItem: NSStatusItem?
-  let updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+  private var loadedSchemaID: String?
+  private var isRimeRunning = false
+  private var workspaceObservers: [NSObjectProtocol] = []
+  private var distributedObservers: [NSObjectProtocol] = []
+  lazy var updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
   var supportsGentleScheduledUpdateReminders: Bool {
     true
   }
@@ -56,25 +60,50 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   }
 
   func applicationWillFinishLaunching(_ notification: Notification) {
+    UNUserNotificationCenter.current().delegate = self
     panel = SquirrelPanel(position: .zero)
-    refreshStatusItem()
     addObservers()
+    setupRime()
+    startRime(fullCheck: false)
+    loadSettings()
+    print("Squirrel reporting!")
+  }
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    _ = updateController
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    // swiftlint:disable:next notification_center_detachment
-    NotificationCenter.default.removeObserver(self)
-    DistributedNotificationCenter.default().removeObserver(self)
+    let workspaceCenter = NSWorkspace.shared.notificationCenter
+    for observer in workspaceObservers {
+      workspaceCenter.removeObserver(observer)
+    }
+    workspaceObservers.removeAll()
+
+    let distributedCenter = DistributedNotificationCenter.default()
+    for observer in distributedObservers {
+      distributedCenter.removeObserver(observer)
+    }
+    distributedObservers.removeAll()
+    distributedCenter.removeObserver(self)
+
     panel?.hide()
     if let item = statusItem {
       NSStatusBar.system.removeStatusItem(item)
       statusItem = nil
     }
+    clearLaunchRecord()
+    shutdownRime()
   }
 
   func updateStatusIcon(asciiMode: Bool, schemaLabel: String?) {
-    DispatchQueue.main.async { [weak self] in
-      self?.applyStatusIcon(asciiMode: asciiMode, schemaLabel: schemaLabel)
+    guard showStatusIcon else { return }
+    if Thread.isMainThread {
+      applyStatusIcon(asciiMode: asciiMode, schemaLabel: schemaLabel)
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        self?.applyStatusIcon(asciiMode: asciiMode, schemaLabel: schemaLabel)
+      }
     }
   }
 
@@ -83,6 +112,15 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     self.shutdownRime()
     self.startRime(fullCheck: true)
     self.loadSettings()
+  }
+
+  func shutdownRime() {
+    config?.close()
+    config = nil
+    loadedSchemaID = nil
+    guard isRimeRunning else { return }
+    isRimeRunning = false
+    rimeAPI.finalize()
   }
 
   func syncUserData() {
@@ -113,25 +151,39 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   static func showMessage(msgText: String?) {
     let center = UNUserNotificationCenter.current()
-    center.requestAuthorization(options: [.alert, .provisional]) { _, error in
-      if let error = error {
-        print("User notification authorization error: \(error.localizedDescription)")
+    func deliverNotification() {
+      let content = UNMutableNotificationContent()
+      content.title = NSLocalizedString("Squirrel", comment: "")
+      if let msgText = msgText {
+        content.subtitle = msgText
+      }
+      content.interruptionLevel = .active
+      let request = UNNotificationRequest(identifier: Self.notificationIdentifier, content: content, trigger: nil)
+      center.add(request) { error in
+        if let error = error {
+          print("User notification request error: \(error.localizedDescription)")
+        }
       }
     }
+
     center.getNotificationSettings { settings in
-      if (settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional) && settings.alertSetting == .enabled {
-        let content = UNMutableNotificationContent()
-        content.title = NSLocalizedString("Squirrel", comment: "")
-        if let msgText = msgText {
-          content.subtitle = msgText
+      switch settings.authorizationStatus {
+      case .authorized, .provisional:
+        if settings.alertSetting == .enabled {
+          deliverNotification()
         }
-        content.interruptionLevel = .active
-        let request = UNNotificationRequest(identifier: Self.notificationIdentifier, content: content, trigger: nil)
-        center.add(request) { error in
+      case .notDetermined:
+        center.requestAuthorization(options: [.alert, .provisional]) { granted, error in
           if let error = error {
-            print("User notification request error: \(error.localizedDescription)")
+            print("User notification authorization error: \(error.localizedDescription)")
+            return
+          }
+          if granted {
+            deliverNotification()
           }
         }
+      default:
+        break
       }
     }
   }
@@ -140,7 +192,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     createDirIfNotExist(path: SquirrelApp.userDir)
     createDirIfNotExist(path: SquirrelApp.logDir)
     // Expose the log directory to librime plugins.
-    setenv("RIME_LOG_DIR", SquirrelApp.logDir.path(), 1)
+    setenv("RIME_LOG_DIR", SquirrelApp.logDir.path(percentEncoded: false), 1)
     // swiftlint:disable identifier_name
     let notification_handler: @convention(c) (UnsafeMutableRawPointer?, RimeSessionId, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void = notificationHandler
     let context_object = Unmanaged.passUnretained(self).toOpaque()
@@ -149,8 +201,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
     var squirrelTraits = RimeTraits.rimeStructInit()
     squirrelTraits.setCString(Bundle.main.sharedSupportPath!, to: \.shared_data_dir)
-    squirrelTraits.setCString(SquirrelApp.userDir.path(), to: \.user_data_dir)
-    squirrelTraits.setCString(SquirrelApp.logDir.path(), to: \.log_dir)
+    squirrelTraits.setCString(SquirrelApp.userDir.path(percentEncoded: false), to: \.user_data_dir)
+    squirrelTraits.setCString(SquirrelApp.logDir.path(percentEncoded: false), to: \.log_dir)
     squirrelTraits.setCString("Squirrel", to: \.distribution_code_name)
     squirrelTraits.setCString("鼠鬚管", to: \.distribution_name)
     squirrelTraits.setCString(Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as! String, to: \.distribution_version)
@@ -161,81 +213,107 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   func startRime(fullCheck: Bool) {
     print("Initializing la rime...")
     rimeAPI.initialize(nil)
+    isRimeRunning = true
     if rimeAPI.start_maintenance(fullCheck) {
       _ = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
     }
   }
 
   func loadSettings() {
+    loadedSchemaID = nil
     config = SquirrelConfig()
-    if !config!.openBaseConfig() {
+    guard let config = config, config.openBaseConfig() else {
+      refreshStatusItem()
       return
     }
 
-    enableNotifications = config!.getString("show_notifications_when") != "never"
-    showStatusIcon = config!.getBool("status_icon/show") ?? true
+    enableNotifications = config.getString("show_notifications_when") != "never"
+    showStatusIcon = config.getBool("status_icon/show") ?? true
     refreshStatusItem()
-    if let panel = panel, let config = self.config {
+    if let panel = panel {
       panel.load(config: config, forDarkMode: false)
       panel.load(config: config, forDarkMode: true)
     }
   }
 
   func loadSettings(for schemaID: String) {
-    if schemaID.count == 0 || schemaID.first == "." {
+    if schemaID.isEmpty || schemaID.first == "." || loadedSchemaID == schemaID {
+      return
+    }
+    guard let panel = panel, let config = self.config else {
       return
     }
     let schema = SquirrelConfig()
-    if let panel = panel, let config = self.config {
-      if schema.open(schemaID: schemaID, baseConfig: config) && schema.has(section: "style") {
-        panel.load(config: schema, forDarkMode: false)
-        panel.load(config: schema, forDarkMode: true)
-      } else {
-        panel.load(config: config, forDarkMode: false)
-        panel.load(config: config, forDarkMode: true)
-      }
+    if schema.open(schemaID: schemaID, baseConfig: config) && schema.has(section: "style") {
+      panel.load(config: schema, forDarkMode: false)
+      panel.load(config: schema, forDarkMode: true)
+    } else {
+      panel.load(config: config, forDarkMode: false)
+      panel.load(config: config, forDarkMode: true)
     }
     schema.close()
+    loadedSchemaID = schemaID
   }
 
   // Detect repeated launches that may indicate a bad configuration loop.
   func problematicLaunchDetected() -> Bool {
     var detected = false
-    let logFile = FileManager.default.temporaryDirectory.appendingPathComponent("squirrel_launch.json", conformingTo: .json)
+    let logFile = Self.launchRecordURL
     do {
       let archive = try Data(contentsOf: logFile, options: [.uncached])
       let decoder = JSONDecoder()
       decoder.dateDecodingStrategy = .millisecondsSince1970
       let previousLaunch = try decoder.decode(Date.self, from: archive)
-      if previousLaunch.timeIntervalSinceNow >= -2 {
+      if (-2.0...0.0).contains(previousLaunch.timeIntervalSinceNow) {
         detected = true
       }
     } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
 
     } catch {
       print("Error occurred during processing launch time archive: \(error.localizedDescription)")
-      return detected
     }
-    do {
-      let encoder = JSONEncoder()
-      encoder.dateEncodingStrategy = .millisecondsSince1970
-      let record = try encoder.encode(Date.now)
-      try record.write(to: logFile)
-    } catch {
-      print("Error occurred during saving launch time to archive: \(error.localizedDescription)")
+    if !detected {
+      do {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        let record = try encoder.encode(Date.now)
+        try record.write(to: logFile, options: .atomic)
+      } catch {
+        print("Error occurred during saving launch time to archive: \(error.localizedDescription)")
+      }
     }
     return detected
   }
 
   func addObservers() {
     let center = NSWorkspace.shared.notificationCenter
-    center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil, using: workspaceWillPowerOff)
+    workspaceObservers.append(
+      center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil) { [weak self] notification in
+        self?.workspaceWillPowerOff(notification)
+      }
+    )
 
     let notifCenter = DistributedNotificationCenter.default()
-    notifCenter.addObserver(forName: .init("SquirrelReloadNotification"), object: nil, queue: nil, using: rimeNeedsReload)
-    notifCenter.addObserver(forName: .init("SquirrelSyncNotification"), object: nil, queue: nil, using: rimeNeedsSync)
-    notifCenter.addObserver(forName: .init("SquirrelToggleASCIIModeNotification"), object: nil, queue: nil, using: rimeToggleASCIIMode)
-    notifCenter.addObserver(forName: .init("SquirrelGetASCIIModeNotification"), object: nil, queue: nil, using: rimeGetASCIIMode)
+    distributedObservers.append(
+      notifCenter.addObserver(forName: .init("SquirrelReloadNotification"), object: nil, queue: nil) { [weak self] notification in
+        self?.rimeNeedsReload(notification)
+      }
+    )
+    distributedObservers.append(
+      notifCenter.addObserver(forName: .init("SquirrelSyncNotification"), object: nil, queue: nil) { [weak self] notification in
+        self?.rimeNeedsSync(notification)
+      }
+    )
+    distributedObservers.append(
+      notifCenter.addObserver(forName: .init("SquirrelToggleASCIIModeNotification"), object: nil, queue: nil) { [weak self] notification in
+        self?.rimeToggleASCIIMode(notification)
+      }
+    )
+    distributedObservers.append(
+      notifCenter.addObserver(forName: .init("SquirrelGetASCIIModeNotification"), object: nil, queue: nil) { [weak self] notification in
+        self?.rimeGetASCIIMode(notification)
+      }
+    )
     // Suspension behavior matters: the default coalescing holds notifications
     // back while the process is inactive, which is exactly the state Squirrel
     // enters when the user switches away — the icon would fail to hide until
@@ -295,20 +373,18 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
       optionName = nil
     }
     if let optionName = optionName {
-      optionName.withCString { name in
-        func shortLabel() -> String? {
-          let stateLabelShort = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, true)
-          return stateLabelShort.asString
-        }
-        func longLabel() -> String? {
-          let stateLabelLong = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, false)
-          return stateLabelLong.asString
-        }
-        if optionName == "ascii_mode" {
-          delegate.updateStatusIcon(asciiMode: state, schemaLabel: shortLabel())
-        }
-        if delegate.enableNotifications {
-          delegate.showStatusMessage(msgTextLong: longLabel(), msgTextShort: shortLabel())
+      let needStatusIcon = optionName == "ascii_mode" && delegate.showStatusIcon
+      let needNotification = delegate.enableNotifications
+      if needStatusIcon || needNotification {
+        optionName.withCString { name in
+          let shortLabel = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, true).asString
+          if needStatusIcon {
+            delegate.updateStatusIcon(asciiMode: state, schemaLabel: shortLabel)
+          }
+          if needNotification {
+            let longLabel = delegate.rimeAPI.get_state_label_abbreviated(sessionId, name, state, false).asString
+            delegate.showStatusMessage(msgTextLong: longLabel, msgTextShort: shortLabel)
+          }
         }
       }
     }
@@ -317,12 +393,17 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
             let eqIndex = messageValue.firstIndex(of: "="), messageValue.first == "_" {
     let key = String(messageValue[..<eqIndex])
     let value = String(messageValue[messageValue.index(after: eqIndex)...])
-    Task.detached { @MainActor in
+    let dispatch = {
       do {
         try delegate.panel?.inputController?.handleReservedProperty(key: key, value: value, for: sessionId)
       } catch {
         print("Error processing handleReservedProperty: \(error)")
       }
+    }
+    if Thread.isMainThread {
+      dispatch()
+    } else {
+      DispatchQueue.main.async(execute: dispatch)
     }
     return
   }
@@ -336,9 +417,24 @@ private func notificationHandler(contextObject: UnsafeMutableRawPointer?, sessio
 }
 
 private extension SquirrelApplicationDelegate {
+  static var launchRecordURL: URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("squirrel_launch.json", conformingTo: .json)
+  }
+
+  func clearLaunchRecord() {
+    try? FileManager.default.removeItem(at: Self.launchRecordURL)
+  }
+
   func showStatusMessage(msgTextLong: String?, msgTextShort: String?) {
-    if !(msgTextLong ?? "").isEmpty || !(msgTextShort ?? "").isEmpty {
-      panel?.updateStatus(long: msgTextLong ?? "", short: msgTextShort ?? "")
+    let long = msgTextLong ?? ""
+    let short = msgTextShort ?? ""
+    guard !long.isEmpty || !short.isEmpty else { return }
+    if Thread.isMainThread {
+      panel?.updateStatus(long: long, short: short)
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        self?.panel?.updateStatus(long: long, short: short)
+      }
     }
   }
 
@@ -366,15 +462,19 @@ private extension SquirrelApplicationDelegate {
 
   @objc func inputSourceChanged(_: Notification) {
     DispatchQueue.main.async { [weak self] in
-      self?.updateStatusItemVisibility()
-      self?.finalizeStrandedComposition()
+      guard let self = self else { return }
+      let isSquirrel = (SquirrelInstaller.currentInputSourceID() ?? "").hasPrefix("im.rime.inputmethod.Squirrel")
+      self.updateStatusItemVisibility(isSquirrel: isSquirrel)
+      if !isSquirrel {
+        self.finalizeStrandedComposition()
+      }
     }
   }
 
-  func updateStatusItemVisibility() {
+  func updateStatusItemVisibility(isSquirrel: Bool? = nil) {
     guard let statusItem = statusItem else { return }
-    let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-    statusItem.isVisible = currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel")
+    let visible = isSquirrel ?? (SquirrelInstaller.currentInputSourceID() ?? "").hasPrefix("im.rime.inputmethod.Squirrel")
+    statusItem.isVisible = visible
   }
 
   // macOS 26 does not call deactivateServer when the input source is switched
@@ -385,8 +485,6 @@ private extension SquirrelApplicationDelegate {
   // Switching via the menu bar calls deactivateServer first, making this a
   // no-op.
   func finalizeStrandedComposition() {
-    let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-    guard !currentInputSourceID.hasPrefix("im.rime.inputmethod.Squirrel") else { return }
     if let inputController = panel?.inputController {
       inputController.deactivateServer(inputController.client())
     }
@@ -394,16 +492,14 @@ private extension SquirrelApplicationDelegate {
 
   func applyStatusIcon(asciiMode: Bool, schemaLabel: String?) {
     guard let button = statusItem?.button else { return }
-    if let schemaLabel = schemaLabel, !schemaLabel.isEmpty {
-      button.title = schemaLabel
+    let title = if let schemaLabel = schemaLabel, !schemaLabel.isEmpty {
+      schemaLabel
     } else {
-      button.title = asciiMode ? "Ａ" : "中"
+      asciiMode ? "Ａ" : "中"
     }
-  }
-
-  func shutdownRime() {
-    config?.close()
-    rimeAPI.finalize()
+    if button.title != title {
+      button.title = title
+    }
   }
 
   func workspaceWillPowerOff(_: Notification) {
@@ -438,11 +534,12 @@ private extension SquirrelApplicationDelegate {
 
   func createDirIfNotExist(path: URL) {
     let fileManager = FileManager.default
-    if !fileManager.fileExists(atPath: path.path()) {
+    let pathString = path.path(percentEncoded: false)
+    if !fileManager.fileExists(atPath: pathString) {
       do {
         try fileManager.createDirectory(at: path, withIntermediateDirectories: true)
       } catch {
-        print("Error creating user data directory: \(path.path())")
+        print("Error creating user data directory: \(pathString)")
       }
     }
   }

@@ -16,7 +16,7 @@ final class SquirrelTheme {
   enum StatusMessageType: String {
     case long, short, mix
   }
-  enum RimeColorSpace {
+  enum RimeColorSpace: Hashable {
     case displayP3, sRGB
     static func from(name: String) -> Self {
       if name == "display_p3" {
@@ -26,27 +26,33 @@ final class SquirrelTheme {
       }
     }
   }
+  enum CandidateFormatSegment: Equatable {
+    case literal(String)
+    case label
+    case candidate
+    case comment
+  }
 
   private(set) var available = true
   private(set) var native = true
   private(set) var memorizeSize = true
   private var colorSpace: RimeColorSpace = .sRGB
 
-  var backgroundColor: NSColor = .windowBackgroundColor
+  var backgroundColor: NSColor = SquirrelTheme.nativeBackgroundColor
   var highlightedPreeditColor: NSColor?
-  var highlightedBackColor: NSColor? = .selectedTextBackgroundColor
+  var highlightedBackColor: NSColor? = .selectedContentBackgroundColor
   var preeditBackgroundColor: NSColor?
   var candidateBackColor: NSColor?
-  var borderColor: NSColor?
+  var borderColor: NSColor? = SquirrelTheme.nativeBorderColor
 
   private var textColor: NSColor = .secondaryLabelColor
   private var highlightedTextColor: NSColor = .labelColor
   private var candidateTextColor: NSColor = .labelColor
-  private var highlightedCandidateTextColor: NSColor = .labelColor
+  private var highlightedCandidateTextColor: NSColor = .alternateSelectedControlTextColor
   private var candidateLabelColor: NSColor? = .secondaryLabelColor
-  private var highlightedCandidateLabelColor: NSColor? = .secondaryLabelColor
+  private var highlightedCandidateLabelColor: NSColor? = SquirrelTheme.nativeHighlightedSecondaryTextColor
   private var commentTextColor: NSColor? = .secondaryLabelColor
-  private var highlightedCommentTextColor: NSColor? = .secondaryLabelColor
+  private var highlightedCommentTextColor: NSColor? = SquirrelTheme.nativeHighlightedSecondaryTextColor
   // Semantic comment colors (proposal in rime/squirrel#1124).
   private(set) var accentCommentTextColor: NSColor?
   private(set) var warningCommentTextColor: NSColor?
@@ -57,10 +63,12 @@ final class SquirrelTheme {
   private(set) var shadowSize: CGFloat = 0
   private(set) var borderWidth: CGFloat = 0
   private(set) var borderHeight: CGFloat = 0
+  private var customBorderLineWidth: CGFloat?
   private(set) var linespace: CGFloat = 0
   private(set) var preeditLinespace: CGFloat = 0
   private(set) var baseOffset: CGFloat = 0
   private(set) var alpha: CGFloat = 1
+  private var linearSeparatorString = "  "
 
   private(set) var translucency = false
   private(set) var mutualExclusive = false
@@ -171,6 +179,13 @@ final class SquirrelTheme {
     style.paragraphSpacingBefore = linespace / 2
     return style as NSParagraphStyle
   }()
+  private(set) lazy var linearParagraphStyle: NSParagraphStyle = {
+    let style = NSParagraphStyle.default.mutableCopy() as! NSMutableParagraphStyle
+    style.paragraphSpacing = max(0, linespace / 2)
+    style.paragraphSpacingBefore = max(0, preeditLinespace / 2 + hilitedCornerRadius / 2 - linespace)
+    style.lineSpacing = max(0, linespace)
+    return style as NSParagraphStyle
+  }()
   private(set) lazy var preeditParagraphStyle: NSParagraphStyle = {
     let style = NSMutableParagraphStyle.default.mutableCopy() as! NSMutableParagraphStyle
     style.paragraphSpacing = preeditLinespace / 2 + hilitedCornerRadius / 2
@@ -182,17 +197,28 @@ final class SquirrelTheme {
   } else {
     NSSize(width: borderWidth + cornerRadius, height: borderHeight + cornerRadius)
   }
-  private(set) lazy var borderLineWidth: CGFloat = min(borderHeight, borderWidth)
+  private(set) lazy var borderLineWidth: CGFloat = customBorderLineWidth ?? min(borderHeight, borderWidth)
+  private(set) lazy var candidateFormatSegments: [CandidateFormatSegment] = Self.parseCandidateFormat(_candidateFormat)
+  private(set) lazy var hasLabelPlaceholder: Bool = candidateFormatSegments.contains(.label)
+  private(set) lazy var lineSeparator: NSAttributedString = NSAttributedString(string: linear ? linearSeparatorString : "\n", attributes: attrs)
+  private(set) lazy var linearSeparatorWidth: CGFloat = {
+    guard linear else { return 0 }
+    let sepStr = NSMutableAttributedString(string: linearSeparatorString, attributes: attrs)
+    if vertical {
+      sepStr.addAttribute(.verticalGlyphForm, value: 1, range: NSRange(location: 0, length: sepStr.length))
+    }
+    return sepStr.boundingRect(with: .zero).width
+  }()
   private(set) var candidateFormat: String {
     get {
       _candidateFormat
     } set {
       var newTemplate = newValue
-      if newTemplate.contains(/%@/) {
-        newTemplate.replace(/%@/, with: "[candidate] [comment]")
+      if newTemplate.contains("%@") {
+        newTemplate = newTemplate.replacingOccurrences(of: "%@", with: "[candidate] [comment]")
       }
-      if newTemplate.contains(/%c/) {
-        newTemplate.replace(/%c/, with: "[label]")
+      if newTemplate.contains("%c") {
+        newTemplate = newTemplate.replacingOccurrences(of: "%c", with: "[label]")
       }
       _candidateFormat = newTemplate
     }
@@ -219,11 +245,13 @@ final class SquirrelTheme {
     candidateFormat ?= config.getString("style/candidate_format")
 
     alpha ?= config.getDouble("style/alpha").map { min(1, max(0, $0)) }
-    cornerRadius ?= config.getDouble("style/corner_radius")
-    hilitedCornerRadius ?= config.getDouble("style/hilited_corner_radius")
+    cornerRadius ?= config.getDouble("style/corner_radius").map { max(0, $0) }
+    hilitedCornerRadius ?= config.getDouble("style/hilited_corner_radius").map { max(0, $0) }
     surroundingExtraExpansion ?= config.getDouble("style/surrounding_extra_expansion")
     borderHeight ?= config.getDouble("style/border_height")
     borderWidth ?= config.getDouble("style/border_width")
+    customBorderLineWidth ?= config.getDouble("style/border_line_width").map { max(0, $0) }
+    linearSeparatorString ?= config.getString("style/linear_separator")
     linespace ?= config.getDouble("style/line_spacing")
     preeditLinespace ?= config.getDouble("style/spacing")
     baseOffset ?= config.getDouble("style/base_offset")
@@ -281,11 +309,13 @@ final class SquirrelTheme {
         preeditFontSize ?= config.getDouble("\(prefix)/preedit_font_point")
 
         alpha ?= config.getDouble("\(prefix)/alpha").map { max(0, min(1, $0)) }
-        cornerRadius ?= config.getDouble("\(prefix)/corner_radius")
-        hilitedCornerRadius ?= config.getDouble("\(prefix)/hilited_corner_radius")
+        cornerRadius ?= config.getDouble("\(prefix)/corner_radius").map { max(0, $0) }
+        hilitedCornerRadius ?= config.getDouble("\(prefix)/hilited_corner_radius").map { max(0, $0) }
         surroundingExtraExpansion ?= config.getDouble("\(prefix)/surrounding_extra_expansion")
         borderHeight ?= config.getDouble("\(prefix)/border_height")
         borderWidth ?= config.getDouble("\(prefix)/border_width")
+        customBorderLineWidth ?= config.getDouble("\(prefix)/border_line_width").map { max(0, $0) }
+        linearSeparatorString ?= config.getString("\(prefix)/linear_separator")
         linespace ?= config.getDouble("\(prefix)/line_spacing")
         preeditLinespace ?= config.getDouble("\(prefix)/spacing")
         baseOffset ?= config.getDouble("\(prefix)/base_offset")
@@ -295,18 +325,76 @@ final class SquirrelTheme {
       available = false
     }
 
-    fonts = decodeFonts(from: fontName)
+    var decodedFontsCache = [String: [NSFont]]()
+    func cachedDecodeFonts(from name: String?) -> [NSFont] {
+      guard let name else { return [] }
+      if let cached = decodedFontsCache[name] {
+        return cached
+      }
+      let decoded = decodeFonts(from: name)
+      decodedFontsCache[name] = decoded
+      return decoded
+    }
+
+    fonts = cachedDecodeFonts(from: fontName)
     self.fontSize = fontSize
-    labelFonts = decodeFonts(from: labelFontName ?? fontName)
+    labelFonts = cachedDecodeFonts(from: labelFontName ?? fontName)
     self.labelFontSize = labelFontSize
-    commentFonts = decodeFonts(from: commentFontName ?? fontName)
+    commentFonts = cachedDecodeFonts(from: commentFontName ?? fontName)
     self.commentFontSize = commentFontSize
-    preeditFonts = decodeFonts(from: preeditFontName ?? fontName)
+    preeditFonts = cachedDecodeFonts(from: preeditFontName ?? fontName)
     self.preeditFontSize = preeditFontSize
   }
 }
 
 private extension SquirrelTheme {
+  static let nativeBackgroundColor = NSColor(name: nil) { appearance in
+    if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+      return NSColor(srgbRed: 0.176, green: 0.176, blue: 0.180, alpha: 1.0)
+    }
+    return NSColor(srgbRed: 0.969, green: 0.969, blue: 0.973, alpha: 1.0)
+  }
+  static let nativeBorderColor = NSColor(name: nil) { appearance in
+    if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+      return NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14)
+    }
+    return NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.10)
+  }
+  static let nativeHighlightedSecondaryTextColor = NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.8)
+
+  static func parseCandidateFormat(_ format: String) -> [CandidateFormatSegment] {
+    let placeholders: [(String, CandidateFormatSegment)] = [
+      ("[label]", .label),
+      ("[candidate]", .candidate),
+      ("[comment]", .comment)
+    ]
+    var segments = [CandidateFormatSegment]()
+    var literalStart = format.startIndex
+    var cursor = format.startIndex
+    while cursor < format.endIndex {
+      if format[cursor] == "[" {
+        var matched: (String, CandidateFormatSegment)?
+        for entry in placeholders where format[cursor...].hasPrefix(entry.0) {
+          matched = entry
+          break
+        }
+        if let (token, segment) = matched {
+          if literalStart < cursor {
+            segments.append(.literal(String(format[literalStart..<cursor])))
+          }
+          segments.append(segment)
+          cursor = format.index(cursor, offsetBy: token.count)
+          literalStart = cursor
+          continue
+        }
+      }
+      cursor = format.index(after: cursor)
+    }
+    if literalStart < format.endIndex {
+      segments.append(.literal(String(format[literalStart..<format.endIndex])))
+    }
+    return segments
+  }
   func combineFonts(_ fonts: [NSFont], size: CGFloat?) -> NSFont? {
     if fonts.count == 0 { return nil }
     if fonts.count == 1 {
@@ -351,14 +439,23 @@ private extension SquirrelTheme {
   }
 
   func blendColor(foregroundColor: NSColor, backgroundColor: NSColor?) -> NSColor {
-    let foregroundColor = foregroundColor.usingColorSpace(NSColorSpace.deviceRGB)!
-    let backgroundColor = (backgroundColor ?? NSColor.gray).usingColorSpace(NSColorSpace.deviceRGB)!
+    let targetSpace: NSColorSpace = colorSpace == .displayP3 ? .displayP3 : .sRGB
+    guard let fgColor = foregroundColor.usingColorSpace(targetSpace),
+          let bgColor = (backgroundColor ?? NSColor.gray).usingColorSpace(targetSpace) else {
+      return foregroundColor
+    }
     func blend(foreground: CGFloat, background: CGFloat) -> CGFloat {
       return (foreground * 2 + background) / 3
     }
-    return NSColor(deviceRed: blend(foreground: foregroundColor.redComponent, background: backgroundColor.redComponent),
-                   green: blend(foreground: foregroundColor.greenComponent, background: backgroundColor.greenComponent),
-                   blue: blend(foreground: foregroundColor.blueComponent, background: backgroundColor.blueComponent),
-                   alpha: blend(foreground: foregroundColor.alphaComponent, background: backgroundColor.alphaComponent))
+    let red = blend(foreground: fgColor.redComponent, background: bgColor.redComponent)
+    let green = blend(foreground: fgColor.greenComponent, background: bgColor.greenComponent)
+    let blue = blend(foreground: fgColor.blueComponent, background: bgColor.blueComponent)
+    let alpha = blend(foreground: fgColor.alphaComponent, background: bgColor.alphaComponent)
+    switch colorSpace {
+    case .displayP3:
+      return NSColor(displayP3Red: red, green: green, blue: blue, alpha: alpha)
+    case .sRGB:
+      return NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
   }
 }

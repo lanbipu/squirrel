@@ -15,9 +15,14 @@ struct SquirrelApp {
   } else {
     try! FileManager.default.url(for: .libraryDirectory, in: .userDomainMask, appropriateFor: nil, create: false).appendingPathComponent("Rime", isDirectory: true)
   }
-  static let appDir = "/Library/Input Methods/Squirrel.app".withCString { dir in
-    URL(fileURLWithFileSystemRepresentation: dir, isDirectory: false, relativeTo: nil)
-  }
+  static let appDir: URL = {
+    if Bundle.main.bundleURL.pathExtension == "app" {
+      return Bundle.main.bundleURL
+    }
+    return "/Library/Input Methods/Squirrel.app".withCString { dir in
+      URL(fileURLWithFileSystemRepresentation: dir, isDirectory: false, relativeTo: nil)
+    }
+  }()
   static let logDir = FileManager.default.temporaryDirectory.appending(component: "rime.squirrel", directoryHint: .isDirectory)
 
   // swiftlint:disable:next cyclomatic_complexity
@@ -76,6 +81,7 @@ struct SquirrelApp {
           rimeAPI.setup(&builderTraits)
           rimeAPI.deployer_initialize(nil)
           _ = rimeAPI.deploy()
+          rimeAPI.finalize()
           return true
         case "--sync":
           DistributedNotificationCenter.default().postNotificationName(.init("SquirrelSyncNotification"), object: nil, userInfo: nil, deliverImmediately: true)
@@ -126,17 +132,8 @@ struct SquirrelApp {
 
     autoreleasepool {
       let main = Bundle.main
-      let connectionName = main.object(forInfoDictionaryKey: "InputMethodConnectionName") as! String
-      _ = IMKServer(name: connectionName, bundleIdentifier: main.bundleIdentifier!)
-      let app = NSApplication.shared
       let delegate = SquirrelApplicationDelegate()
-      app.delegate = delegate
-      app.setActivationPolicy(.accessory)
-
-      // OpenCC uses relative dictionary paths from SharedSupport.
-      FileManager.default.changeCurrentDirectoryPath(main.sharedSupportPath!)
-
-      if NSApp.squirrelAppDelegate.problematicLaunchDetected() {
+      if delegate.problematicLaunchDetected() {
         print("Problematic launch detected!")
         let args = ["Problematic launch detected! Squirrel may be suffering a crash due to improper configuration. Revert previous modifications to see if the problem recurs."]
         let task = Process()
@@ -145,16 +142,23 @@ struct SquirrelApp {
         }
         task.arguments = args
         try? task.run()
-      } else {
-        NSApp.squirrelAppDelegate.setupRime()
-        NSApp.squirrelAppDelegate.startRime(fullCheck: false)
-        NSApp.squirrelAppDelegate.loadSettings()
-        print("Squirrel reporting!")
+        return
       }
 
-      app.run()
+      let connectionName = main.object(forInfoDictionaryKey: "InputMethodConnectionName") as! String
+      let server = IMKServer(name: connectionName, bundleIdentifier: main.bundleIdentifier!)
+      let app = NSApplication.shared
+      app.delegate = delegate
+      app.setActivationPolicy(.accessory)
+
+      // OpenCC uses relative dictionary paths from SharedSupport.
+      FileManager.default.changeCurrentDirectoryPath(main.sharedSupportPath!)
+
+      withExtendedLifetime((server, delegate)) {
+        app.run()
+      }
       print("Squirrel is quitting...")
-      rimeAPI.finalize()
+      delegate.shutdownRime()
     }
     return
   }

@@ -8,10 +8,19 @@
 import AppKit
 
 final class SquirrelConfig {
+  private struct ColorCacheKey: Hashable {
+    let option: String
+    let colorSpace: SquirrelTheme.RimeColorSpace
+  }
+
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   private(set) var isOpen = false
 
-  private var cache: [String: Any] = [:]
+  private var boolCache: [String: Bool?] = [:]
+  private var doubleCache: [String: CGFloat?] = [:]
+  private var stringCache: [String: String?] = [:]
+  private var colorCache: [ColorCacheKey: NSColor?] = [:]
+  private var appOptionsCache: [String: [String: Bool]] = [:]
   private var config: RimeConfig = .init()
   private var baseConfig: SquirrelConfig?
 
@@ -36,6 +45,11 @@ final class SquirrelConfig {
       baseConfig = nil
       isOpen = false
     }
+    boolCache.removeAll()
+    doubleCache.removeAll()
+    stringCache.removeAll()
+    colorCache.removeAll()
+    appOptionsCache.removeAll()
   }
 
   deinit {
@@ -54,69 +68,89 @@ final class SquirrelConfig {
   }
 
   func getBool(_ option: String) -> Bool? {
-    if let cachedValue = cachedValue(of: Bool.self, forKey: option) {
-      return cachedValue
+    guard isOpen else { return nil }
+    if let cached = boolCache[option] {
+      return cached
     }
     var value = false
-    if isOpen && rimeAPI.config_get_bool(&config, option, &value) {
-      cache[option] = value
-      return value
+    let result: Bool? = if rimeAPI.config_get_bool(&config, option, &value) {
+      value
+    } else {
+      baseConfig?.getBool(option)
     }
-    return baseConfig?.getBool(option)
+    boolCache.updateValue(result, forKey: option)
+    return result
   }
 
   func getDouble(_ option: String) -> CGFloat? {
-    if let cachedValue = cachedValue(of: Double.self, forKey: option) {
-      return cachedValue
+    guard isOpen else { return nil }
+    if let cached = doubleCache[option] {
+      return cached
     }
     var value: Double = 0
-    if isOpen && rimeAPI.config_get_double(&config, option, &value) {
-      cache[option] = value
-      return value
+    let result: CGFloat? = if rimeAPI.config_get_double(&config, option, &value) {
+      CGFloat(value)
+    } else {
+      baseConfig?.getDouble(option)
     }
-    return baseConfig?.getDouble(option)
+    doubleCache.updateValue(result, forKey: option)
+    return result
   }
 
   func getString(_ option: String) -> String? {
-    if let cachedValue = cachedValue(of: String.self, forKey: option) {
-      return cachedValue
-    }
-    if isOpen, let value = rimeAPI.config_get_cstring(&config, option) {
-      cache[option] = String(cString: value)
-      return String(cString: value)
+    guard isOpen else { return nil }
+    if let value = getLocalString(option) {
+      return value
     }
     return baseConfig?.getString(option)
   }
 
   func getColor(_ option: String, inSpace colorSpace: SquirrelTheme.RimeColorSpace) -> NSColor? {
-    if let cachedValue = cachedValue(of: NSColor.self, forKey: option) {
-      return cachedValue
+    guard isOpen else { return nil }
+    let cacheKey = ColorCacheKey(option: option, colorSpace: colorSpace)
+    if let cached = colorCache[cacheKey] {
+      return cached
     }
-    if let colorStr = getString(option), let color = color(from: colorStr, inSpace: colorSpace) {
-      cache[option] = color
-      return color
+    let result: NSColor?
+    if let colorStr = getLocalString(option) {
+      // Do not fall through to baseConfig when this config defines the key with an invalid color value.
+      result = color(from: colorStr, inSpace: colorSpace)
+    } else {
+      result = baseConfig?.getColor(option, inSpace: colorSpace)
     }
-    return baseConfig?.getColor(option, inSpace: colorSpace)
+    colorCache.updateValue(result, forKey: cacheKey)
+    return result
   }
 
   func getAppOptions(_ appName: String) -> [String: Bool] {
+    guard isOpen else { return [:] }
+    if let cached = appOptionsCache[appName] {
+      return cached
+    }
     let rootKey = "app_options/\(appName)"
     var appOptions = [String: Bool]()
     var iterator = RimeConfigIterator()
-    _ = rimeAPI.config_begin_map(&iterator, &config, rootKey)
-    while rimeAPI.config_next(&iterator) {
-      if let key = iterator.key, let path = iterator.path, let value = getBool(String(cString: path)) {
-        appOptions[String(cString: key)] = value
+    if rimeAPI.config_begin_map(&iterator, &config, rootKey) {
+      while rimeAPI.config_next(&iterator) {
+        if let key = iterator.key, let path = iterator.path, let value = getBool(String(cString: path)) {
+          appOptions[String(cString: key)] = value
+        }
       }
+      rimeAPI.config_end(&iterator)
     }
-    rimeAPI.config_end(&iterator)
+    appOptionsCache[appName] = appOptions
     return appOptions
   }
 }
 
 private extension SquirrelConfig {
-  func cachedValue<T>(of: T.Type, forKey key: String) -> T? {
-    return cache[key] as? T
+  func getLocalString(_ option: String) -> String? {
+    if let cached = stringCache[option] {
+      return cached
+    }
+    let result = rimeAPI.config_get_cstring(&config, option).map { String(cString: $0) }
+    stringCache.updateValue(result, forKey: option)
+    return result
   }
 
   func color(from colorStr: String, inSpace colorSpace: SquirrelTheme.RimeColorSpace) -> NSColor? {

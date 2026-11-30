@@ -12,30 +12,39 @@ final class SquirrelInputController: IMKInputController {
   private static var unknownAppCnt: UInt = 0
 
   private weak var client: IMKTextInput?
+  private weak var lastClientObject: AnyObject?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   private var preedit: String = ""
-  private var selRange: NSRange = .empty
+  private var selRange: NSRange = NSRange(location: 0, length: 0)
   private var caretPos: Int = 0
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
   private var inlinePreedit = false
   private var inlineCandidate = false
+  private var syncedLinear: Bool?
+  private var syncedVertical: Bool?
   private var chordKeyCodes: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
   private var chordModifiers: [UInt32] = .init(repeating: 0, count: SquirrelInputController.keyRollOver)
   private var chordKeyCount: Int = 0
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
+  private var notificationObservers: [NSObjectProtocol] = []
+  private var hasPendingReservedComments = false
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
     guard let event = event else { return false }
-    let modifiers = event.modifierFlags
+    let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     let changes = lastModifiers.symmetricDifference(modifiers)
 
     // Return true to consume the key event; return false to pass it to the client app.
     var handled = false
+
+    if let senderClient = sender as? IMKTextInput {
+      self.client = senderClient
+    }
 
     if session == 0 || !rimeAPI.find_session(session) {
       createSession()
@@ -44,10 +53,17 @@ final class SquirrelInputController: IMKInputController {
       }
     }
 
-    self.client ?= sender as? IMKTextInput
-    if let app = client?.bundleIdentifier(), currentApp != app {
-      currentApp = app
-      updateAppOptions()
+    let currentClientObject = self.client as AnyObject?
+    if currentClientObject !== lastClientObject || currentApp.isEmpty {
+      lastClientObject = currentClientObject
+      if let app = self.client?.bundleIdentifier(), currentApp != app {
+        currentApp = app
+        updateAppOptions()
+      }
+    }
+
+    if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController !== self {
+      panel.inputController = self
     }
 
     switch event.type {
@@ -56,29 +72,20 @@ final class SquirrelInputController: IMKInputController {
         handled = true
         break
       }
-      var rimeModifiers: UInt32 = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
-      // Some remote desktop tools send flagsChanged with keyCode 0; infer the real modifier key when needed.
-      var keyCode = event.keyCode
-      if !SquirrelKeycode.modifierKeycodes.contains(keyCode) {
-        guard let inferred = SquirrelKeycode.inferModifierKeycode(from: changes) else {
-          lastModifiers = modifiers
-          rimeUpdate()
-          handled = true
-          break
-        }
-        keyCode = inferred
-      }
-      let rimeKeycode: UInt32 = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: nil, shift: false, caps: false)
+      let rimeModifiers: UInt32 = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
+      let eventKeyCode = event.keyCode
+      var sentKey = false
 
       if changes.contains(.capsLock) {
         // Rime expects XK_Caps_Lock before the lock mask changes; NSFlagsChanged has already applied it.
-        rimeModifiers ^= kLockMask.rawValue
-        _ = processKey(rimeKeycode, modifiers: rimeModifiers)
+        _ = processKey(UInt32(XK_Caps_Lock), modifiers: rimeModifiers ^ kLockMask.rawValue)
+        sentKey = true
       }
 
       // Process releases first because some modifier releases arrive with the next keydown.
       var buffer = [(keycode: UInt32, modifier: UInt32)]()
       for flag in [NSEvent.ModifierFlags.shift, .control, .option, .command] where changes.contains(flag) {
+        guard let rimeKeycode = SquirrelKeycode.modifierKeycode(for: flag, eventKeyCode: eventKeyCode) else { continue }
         if modifiers.contains(flag) {
           buffer.append((keycode: rimeKeycode, modifier: rimeModifiers))
         } else {
@@ -87,10 +94,14 @@ final class SquirrelInputController: IMKInputController {
       }
       for (keycode, modifier) in buffer {
         _ = processKey(keycode, modifiers: modifier)
+        sentKey = true
       }
 
       lastModifiers = modifiers
-      rimeUpdate()
+      let rimeRelevantChanges = changes.intersection([.capsLock, .shift, .control, .option, .command])
+      if sentKey && rimeRelevantChanges != [.command] {
+        rimeUpdate()
+      }
 
     case .keyDown:
       // Let client apps handle Command shortcuts.
@@ -105,15 +116,13 @@ final class SquirrelInputController: IMKInputController {
          (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
         keyChars = event.characters
       }
-      if let char = keyChars?.first {
-        let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: char,
-                                                           shift: modifiers.contains(.shift),
-                                                           caps: modifiers.contains(.capsLock))
-        if rimeKeycode != 0 {
-          let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
-          handled = processKey(rimeKeycode, modifiers: rimeModifiers)
-          rimeUpdate()
-        }
+      let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(keycode: keyCode, keychar: keyChars?.first,
+                                                         shift: modifiers.contains(.shift),
+                                                         caps: modifiers.contains(.capsLock))
+      if rimeKeycode != 0 && rimeKeycode != UInt32(XK_VoidSymbol) {
+        let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
+        handled = processKey(rimeKeycode, modifiers: rimeModifiers)
+        rimeUpdate()
       }
 
     default:
@@ -142,20 +151,21 @@ final class SquirrelInputController: IMKInputController {
   }
 
   func moveCaret(forward: Bool) -> Bool {
-    let currentCaretPos = rimeAPI.get_caret_pos(session)
+    guard session != 0 && rimeAPI.find_session(session) else { return false }
+    let currentCaretPos = Int(rimeAPI.get_caret_pos(session))
     guard let input = rimeAPI.get_input(session) else { return false }
+    let inputStr = String(cString: input)
+    let currentIndex = safeIndex(in: inputStr, utf8Offset: currentCaretPos)
+    let newIndex: String.Index
     if forward {
-      if currentCaretPos <= 0 {
-        return false
-      }
-      rimeAPI.set_caret_pos(session, currentCaretPos - 1)
+      guard currentIndex > inputStr.startIndex else { return false }
+      newIndex = inputStr.index(before: currentIndex)
     } else {
-      let inputStr = String(cString: input)
-      if currentCaretPos >= inputStr.utf8.count {
-        return false
-      }
-      rimeAPI.set_caret_pos(session, currentCaretPos + 1)
+      guard currentIndex < inputStr.endIndex else { return false }
+      newIndex = inputStr.index(after: currentIndex)
     }
+    let newCaretPos = inputStr.utf8.distance(from: inputStr.startIndex, to: newIndex)
+    rimeAPI.set_caret_pos(session, newCaretPos)
     rimeUpdate()
     return true
   }
@@ -189,7 +199,10 @@ final class SquirrelInputController: IMKInputController {
       lastModifiers.remove(.capsLock)
     }
     preedit = ""
-    if session != 0 {
+    selRange = NSRange(location: 0, length: 0)
+    caretPos = 0
+    NSApp.squirrelAppDelegate.panel?.inputController = self
+    if NSApp.squirrelAppDelegate.showStatusIcon && session != 0 && rimeAPI.find_session(session) {
       let state = rimeAPI.get_option(session, "ascii_mode")
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
       NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
@@ -201,27 +214,38 @@ final class SquirrelInputController: IMKInputController {
     super.init(server: server, delegate: delegate, client: client)
     createSession()
 
-    NotificationCenter.default.addObserver(
-      forName: .init("SquirrelSetASCIIModeNotification"),
-      object: nil,
-      queue: nil
-    ) { [weak self] notification in
-      self?.handleASCIIModeToggle(notification)
-    }
+    notificationObservers.append(
+      NotificationCenter.default.addObserver(
+        forName: .init("SquirrelSetASCIIModeNotification"),
+        object: nil,
+        queue: nil
+      ) { [weak self] notification in
+        self?.handleASCIIModeToggle(notification)
+      }
+    )
 
-    NotificationCenter.default.addObserver(
-      forName: .init("SquirrelReportASCIIModeNotification"),
-      object: nil,
-      queue: nil
-    ) { [weak self] notification in
-      self?.reportASCIIMode(notification)
-    }
+    notificationObservers.append(
+      NotificationCenter.default.addObserver(
+        forName: .init("SquirrelReportASCIIModeNotification"),
+        object: nil,
+        queue: nil
+      ) { [weak self] notification in
+        self?.reportASCIIMode(notification)
+      }
+    )
   }
 
   override func deactivateServer(_ sender: Any!) {
+    clearChord()
     hidePalettes()
     commitComposition(sender)
+    if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
+      panel.inputController = nil
+    }
     client = nil
+    lastClientObject = nil
+    specialCommentIndices = [:]
+    hasPendingReservedComments = false
   }
 
   override func hidePalettes() {
@@ -231,11 +255,18 @@ final class SquirrelInputController: IMKInputController {
 
   override func commitComposition(_ sender: Any!) {
     self.client ?= sender as? IMKTextInput
-    if session != 0 {
+    if session != 0 && rimeAPI.find_session(session) {
       if let input = rimeAPI.get_input(session) {
-        commit(string: String(cString: input))
-        rimeAPI.clear_composition(session)
+        let inputStr = String(cString: input)
+        if !inputStr.isEmpty {
+          commit(string: inputStr)
+          rimeAPI.clear_composition(session)
+          return
+        }
       }
+    }
+    if !preedit.isEmpty {
+      commit(string: "")
     }
   }
 
@@ -294,18 +325,29 @@ final class SquirrelInputController: IMKInputController {
   func handleReservedProperty(key rawKey: String, value rawValue: String, for sessionId: RimeSessionId) throws(ReservedPropertyError) {
     guard session == sessionId, session != 0, rimeAPI.find_session(session) else { return }
     guard let key = ReservedPropertyKey(rawValue: rawKey) else { throw .unknownInput(rawKey) }
-    let parsed = try ReservedPropertyValue.parse(rawValue)
     switch key {
-    case .commentHighlight:
-      specialCommentIndices[.commentHighlight] = try parsed.indices()
-    case .commentWarning:
-      specialCommentIndices[.commentWarning] = try parsed.indices()
     case .refreshUI:
       rimeUpdate(clearReservedComments: false)
+    case .commentHighlight, .commentWarning:
+      if rawValue.isEmpty {
+        specialCommentIndices.removeValue(forKey: key)
+      } else {
+        let parsed = try ReservedPropertyValue.parse(rawValue)
+        let indices = try parsed.indices()
+        if indices.isEmpty {
+          specialCommentIndices.removeValue(forKey: key)
+        } else {
+          specialCommentIndices[key] = indices
+        }
+      }
+      hasPendingReservedComments = true
     }
   }
 
   deinit {
+    for observer in notificationObservers {
+      NotificationCenter.default.removeObserver(observer)
+    }
     destroySession()
   }
 }
@@ -314,7 +356,7 @@ private extension SquirrelInputController {
 
   func onChordTimer(_: Timer) {
     var processedKeys = false
-    if chordKeyCount > 0 && session != 0 {
+    if chordKeyCount > 0 && session != 0 && rimeAPI.find_session(session) {
       // Chord typing releases are synthesized after the configured timeout.
       for i in 0..<chordKeyCount {
         let handled = rimeAPI.process_key(session, Int32(chordKeyCodes[i]), Int32(chordModifiers[i] | kReleaseMask.rawValue))
@@ -346,7 +388,9 @@ private extension SquirrelInputController {
     if let duration = NSApp.squirrelAppDelegate.config?.getDouble("chord_duration"), duration > 0 {
       chordDuration = duration
     }
-    chordTimer = Timer.scheduledTimer(withTimeInterval: chordDuration, repeats: false, block: onChordTimer)
+    chordTimer = Timer.scheduledTimer(withTimeInterval: chordDuration, repeats: false) { [weak self] timer in
+      self?.onChordTimer(timer)
+    }
   }
 
   func clearChord() {
@@ -360,14 +404,23 @@ private extension SquirrelInputController {
   }
 
   func createSession() {
-    let app = client?.bundleIdentifier() ?? {
+    let app: String
+    if let bundleID = client?.bundleIdentifier() {
+      app = bundleID
+      lastClientObject = client as AnyObject?
+    } else {
       SquirrelInputController.unknownAppCnt &+= 1
-      return "UnknownApp\(SquirrelInputController.unknownAppCnt)"
-    }()
+      app = "UnknownApp\(SquirrelInputController.unknownAppCnt)"
+      lastClientObject = nil
+    }
     print("createSession: \(app)")
     currentApp = app
     session = rimeAPI.create_session()
     schemaId = ""
+    syncedLinear = nil
+    syncedVertical = nil
+    specialCommentIndices = [:]
+    hasPendingReservedComments = false
 
     if session != 0 {
       updateAppOptions()
@@ -389,6 +442,59 @@ private extension SquirrelInputController {
         rimeAPI.set_property(session, "client_app", name)
       }
     }
+    updateInlineOptions()
+  }
+
+  func updateInlineOptions() {
+    guard session != 0, let panel = NSApp.squirrelAppDelegate.panel else { return }
+    let noInline = rimeAPI.get_option(session, "no_inline")
+    inlinePreedit = (panel.inlinePreedit && !noInline) || rimeAPI.get_option(session, "inline")
+    inlineCandidate = panel.inlineCandidate && !noInline
+    rimeAPI.set_option(session, "soft_cursor", !inlinePreedit)
+  }
+
+  func syncLayoutOptions() {
+    guard session != 0, let panel = NSApp.squirrelAppDelegate.panel else { return }
+    let linear = panel.linear
+    if syncedLinear != linear {
+      syncedLinear = linear
+      rimeAPI.set_option(session, "_linear", linear)
+    }
+    let vertical = panel.vertical
+    if syncedVertical != vertical {
+      syncedVertical = vertical
+      rimeAPI.set_option(session, "_vertical", vertical)
+    }
+  }
+
+  func syncSchemaIfNeeded() {
+    var newSchemaId: String?
+    withUnsafeTemporaryAllocation(of: CChar.self, capacity: 256) { buffer in
+      guard let base = buffer.baseAddress else { return }
+      base[0] = 0
+      base[buffer.count - 1] = 0
+      guard rimeAPI.get_current_schema(session, base, buffer.count - 1) else { return }
+      base[buffer.count - 1] = 0
+      if !schemaId.isEmpty && schemaId.withCString({ strcmp($0, base) == 0 }) {
+        return
+      }
+      newSchemaId = String(cString: base)
+    }
+    if let newSchemaId {
+      schemaId = newSchemaId
+      NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
+      updateInlineOptions()
+      syncLayoutOptions()
+    }
+  }
+
+  func safeIndex(in string: String, utf8Offset: Int) -> String.Index {
+    let clampedOffset = max(0, utf8Offset)
+    var idx = string.utf8.index(string.utf8.startIndex, offsetBy: clampedOffset, limitedBy: string.utf8.endIndex) ?? string.utf8.endIndex
+    while idx > string.startIndex && String.Index(idx, within: string) == nil {
+      idx = string.utf8.index(before: idx)
+    }
+    return String.Index(idx, within: string) ?? string.startIndex
   }
 
   func destroySession() {
@@ -400,14 +506,7 @@ private extension SquirrelInputController {
   }
 
   func processKey(_ rimeKeycode: UInt32, modifiers rimeModifiers: UInt32) -> Bool {
-    if let panel = NSApp.squirrelAppDelegate.panel {
-      if panel.linear != rimeAPI.get_option(session, "_linear") {
-        rimeAPI.set_option(session, "_linear", panel.linear)
-      }
-      if panel.vertical != rimeAPI.get_option(session, "_vertical") {
-        rimeAPI.set_option(session, "_vertical", panel.vertical)
-      }
-    }
+    syncLayoutOptions()
 
     let handled = rimeAPI.process_key(session, Int32(rimeKeycode), Int32(rimeModifiers))
 
@@ -445,38 +544,26 @@ private extension SquirrelInputController {
   }
 
   // Preserve reserved comment marks when librime requests a UI-only refresh.
+  // swiftlint:disable:next cyclomatic_complexity
   func rimeUpdate(clearReservedComments: Bool = true) {
-    if clearReservedComments {
+    if clearReservedComments && !hasPendingReservedComments {
       specialCommentIndices = [:]
     }
+    hasPendingReservedComments = false
     rimeConsumeCommittedText()
-
-    var status = RimeStatus_stdbool.rimeStructInit()
-    if rimeAPI.get_status(session, &status) {
-      // swiftlint:disable:next identifier_name
-      if let schema_id = status.schema_id, schemaId == "" || schemaId != String(cString: schema_id) {
-        schemaId = String(cString: schema_id)
-        NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
-        if let panel = NSApp.squirrelAppDelegate.panel {
-          inlinePreedit = (panel.inlinePreedit && !rimeAPI.get_option(session, "no_inline")) || rimeAPI.get_option(session, "inline")
-          inlineCandidate = panel.inlineCandidate && !rimeAPI.get_option(session, "no_inline")
-          rimeAPI.set_option(session, "soft_cursor", !inlinePreedit)
-        }
-      }
-      _ = rimeAPI.free_status(&status)
-    }
+    syncSchemaIfNeeded()
 
     var ctx = RimeContext_stdbool.rimeStructInit()
     if rimeAPI.get_context(session, &ctx) {
       let preedit = ctx.composition.preedit.map({ String(cString: $0) }) ?? ""
 
-      let start = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_start)), within: preedit) ?? preedit.startIndex
-      let end = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.sel_end)), within: preedit) ?? preedit.startIndex
-      let caretPos = String.Index(preedit.utf8.index(preedit.utf8.startIndex, offsetBy: Int(ctx.composition.cursor_pos)), within: preedit) ?? preedit.startIndex
+      let start = safeIndex(in: preedit, utf8Offset: Int(ctx.composition.sel_start))
+      let end = max(start, safeIndex(in: preedit, utf8Offset: Int(ctx.composition.sel_end)))
+      let caretPos = safeIndex(in: preedit, utf8Offset: Int(ctx.composition.cursor_pos))
 
       if inlineCandidate {
         var candidatePreview = ctx.commit_text_preview.map { String(cString: $0) } ?? ""
-        let endOfCandidatePreview = candidatePreview.endIndex
+        let endOfPreviewUTF16 = candidatePreview.utf16.count
         if inlinePreedit {
           // 左移光標後的情形：
           // preedit:             ^已選某些字[xiang zuo yi dong]|guangbiao$
@@ -493,7 +580,7 @@ private extension SquirrelInputController {
           // 討論：
           // preedit 與 commit_text_preview 中“已選某些字”部分一致
           // 因此，選中範圍即正在翻譯的碼段“向左移動”中，兩者的 start 值一致
-          // 光標位置的範圍是 start ..= endOfCandidatePreview
+          // 光標位置的範圍是 start ..= endOfPreviewUTF16
           if caretPos >= end && caretPos < preedit.endIndex {
             // 從 preedit 截取光標後未翻譯的編碼“guangbiao”
             candidatePreview += preedit[caretPos...]
@@ -511,12 +598,18 @@ private extension SquirrelInputController {
         }
         // preedit can contain additional prompt text before start:
         // ^(prompt)[selection]$
-        let start = min(start, candidatePreview.endIndex)
-        let caretPos = caretPos <= start ? caretPos : endOfCandidatePreview
+        let previewStart = safeIndex(in: candidatePreview, utf8Offset: Int(ctx.composition.sel_start))
+        let previewStartUTF16 = previewStart.utf16Offset(in: candidatePreview)
+        let previewCaretUTF16: Int
+        if caretPos <= start {
+          previewCaretUTF16 = safeIndex(in: candidatePreview, utf8Offset: Int(ctx.composition.cursor_pos)).utf16Offset(in: candidatePreview)
+        } else {
+          previewCaretUTF16 = endOfPreviewUTF16
+        }
         show(preedit: candidatePreview,
-             selRange: NSRange(location: start.utf16Offset(in: candidatePreview),
-                               length: candidatePreview.utf16.distance(from: start, to: candidatePreview.endIndex)),
-             caretPos: caretPos.utf16Offset(in: candidatePreview))
+             selRange: NSRange(location: previewStartUTF16,
+                               length: candidatePreview.utf16.count - previewStartUTF16),
+             caretPos: previewCaretUTF16)
       } else {
         if inlinePreedit {
           show(preedit: preedit, selRange: NSRange(location: start.utf16Offset(in: preedit), length: preedit.utf16.distance(from: start, to: end)), caretPos: caretPos.utf16Offset(in: preedit))
@@ -527,7 +620,7 @@ private extension SquirrelInputController {
         }
       }
 
-      let numCandidates = Int(ctx.menu.num_candidates)
+      let numCandidates = max(0, Int(ctx.menu.num_candidates))
       var candidates = [String]()
       var comments = [String]()
       for i in 0..<numCandidates {
@@ -537,13 +630,13 @@ private extension SquirrelInputController {
       }
       var labels = [String]()
       // swiftlint:disable identifier_name
-      if let select_keys = ctx.menu.select_keys {
-        labels = String(cString: select_keys).map { String($0) }
-      } else if let select_labels = ctx.select_labels {
-        let pageSize = Int(ctx.menu.page_size)
+      if let select_labels = ctx.select_labels {
+        let pageSize = max(0, Int(ctx.menu.page_size))
         for i in 0..<pageSize {
           labels.append(select_labels[i].map { String(cString: $0) } ?? "")
         }
+      } else if let select_keys = ctx.menu.select_keys {
+        labels = String(cString: select_keys).map { String($0) }
       }
       // swiftlint:enable identifier_name
       let page = Int(ctx.menu.page_no)
@@ -562,14 +655,11 @@ private extension SquirrelInputController {
   func commit(string: String) {
     guard let client = client else { return }
 
-    let forceMarkedText =
-      session != 0 &&
-      rimeAPI.get_option(session, "force_marked_text_for_direct_commit")
-
     // Direct commits such as full-width punctuation do not necessarily have an
     // active marked-text phase. Some NSTextInputClient implementations require
     // one before accepting insertText.
-    if forceMarkedText && preedit.isEmpty && !string.isEmpty {
+    if preedit.isEmpty && !string.isEmpty &&
+        session != 0 && rimeAPI.get_option(session, "force_marked_text_for_direct_commit") {
       let markedText = NSMutableAttributedString(string: string)
       client.setMarkedText(
         markedText,
@@ -580,45 +670,61 @@ private extension SquirrelInputController {
 
     client.insertText(string, replacementRange: .empty)
     preedit = ""
+    selRange = NSRange(location: 0, length: 0)
+    caretPos = 0
     hidePalettes()
   }
 
   func show(preedit: String, selRange: NSRange, caretPos: Int) {
     guard let client = client else { return }
-    if self.preedit == preedit && self.caretPos == caretPos && self.selRange == selRange {
+    let preeditLength = preedit.utf16.count
+    let clampedCaret = min(max(0, caretPos), preeditLength)
+    let start = selRange.location == NSNotFound ? 0 : min(max(0, selRange.location), preeditLength)
+    let clampedSelLength = selRange.location == NSNotFound ? 0 : min(max(0, selRange.length), preeditLength - start)
+    let clampedSelRange = NSRange(location: start, length: clampedSelLength)
+
+    if self.preedit == preedit && self.caretPos == clampedCaret && self.selRange == clampedSelRange {
       return
     }
 
     self.preedit = preedit
-    self.caretPos = caretPos
-    self.selRange = selRange
+    self.caretPos = clampedCaret
+    self.selRange = clampedSelRange
 
-    let start = selRange.location
     let attrString = NSMutableAttributedString(string: preedit)
     if start > 0 {
-      let attrs = mark(forStyle: kTSMHiliteConvertedText, at: NSRange(location: 0, length: start))! as! [NSAttributedString.Key: Any]
-      attrString.setAttributes(attrs, range: NSRange(location: 0, length: start))
+      let convertedRange = NSRange(location: 0, length: start)
+      if let attrs = mark(forStyle: kTSMHiliteConvertedText, at: convertedRange) as? [NSAttributedString.Key: Any] {
+        attrString.setAttributes(attrs, range: convertedRange)
+      }
     }
-    let remainingRange = NSRange(location: start, length: preedit.utf16.count - start)
-    let attrs = mark(forStyle: kTSMHiliteSelectedRawText, at: remainingRange)! as! [NSAttributedString.Key: Any]
-    attrString.setAttributes(attrs, range: remainingRange)
-    client.setMarkedText(attrString, selectionRange: NSRange(location: caretPos, length: 0), replacementRange: .empty)
+    let remainingRange = NSRange(location: start, length: preeditLength - start)
+    if let attrs = mark(forStyle: kTSMHiliteSelectedRawText, at: remainingRange) as? [NSAttributedString.Key: Any] {
+      attrString.setAttributes(attrs, range: remainingRange)
+    }
+    client.setMarkedText(attrString, selectionRange: NSRange(location: clampedCaret, length: 0), replacementRange: .empty)
   }
 
   // swiftlint:disable:next function_parameter_count
   func showPanel(preedit: String, selRange: NSRange, caretPos: Int, candidates: [String], comments: [String], labels: [String], highlighted: Int, page: Int, lastPage: Bool) {
+    guard let panel = NSApp.squirrelAppDelegate.panel else { return }
+    if candidates.isEmpty && preedit.isEmpty && !panel.hasPendingStatusMessage {
+      if panel.isVisible && !panel.isShowingStatusMessage {
+        panel.hide()
+      }
+      return
+    }
     guard let client = client else { return }
     var inputPos = NSRect()
     client.attributes(forCharacterIndex: 0, lineHeightRectangle: &inputPos)
-    if let panel = NSApp.squirrelAppDelegate.panel {
-      panel.position = inputPos
-      panel.inputController = self
-      panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels,
-                   highlighted: highlighted, page: page, lastPage: lastPage, update: true)
-    }
+    panel.position = inputPos
+    panel.inputController = self
+    panel.update(preedit: preedit, selRange: selRange, caretPos: caretPos, candidates: candidates, comments: comments, labels: labels,
+                 highlighted: highlighted, page: page, lastPage: lastPage, update: true)
   }
 
   private func handleASCIIModeToggle(_ notification: Notification) {
+    guard client != nil else { return }
     guard let enableASCII = notification.object as? Bool else { return }
     guard session != 0 && rimeAPI.find_session(session) else { return }
 
@@ -635,7 +741,9 @@ private extension SquirrelInputController {
 
     DistributedNotificationCenter.default().postNotificationName(
       .init("SquirrelASCIIModeResponse"),
-      object: status
+      object: status,
+      userInfo: nil,
+      deliverImmediately: true
     )
   }
 

@@ -14,17 +14,18 @@ final class SquirrelInstaller {
     case hans = "im.rime.inputmethod.Squirrel.Hans"
     case hant = "im.rime.inputmethod.Squirrel.Hant"
   }
-  private lazy var inputSources: [String: TISInputSource] = {
+  private func fetchInputSources() -> [String: TISInputSource] {
+    guard let sourceList = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] else {
+      return [:]
+    }
     var inputSources = [String: TISInputSource]()
-    var matchingSources = [InputMode: TISInputSource]()
-    let sourceList = TISCreateInputSourceList(nil, true).takeRetainedValue() as! [TISInputSource]
     for inputSource in sourceList {
-      let sourceIDRef = TISGetInputSourceProperty(inputSource, kTISPropertyInputSourceID)
-      guard let sourceID = unsafeBitCast(sourceIDRef, to: CFString?.self) as String? else { continue }
+      guard let sourceIDRef = TISGetInputSourceProperty(inputSource, kTISPropertyInputSourceID) else { continue }
+      let sourceID = Unmanaged<CFString>.fromOpaque(sourceIDRef).takeUnretainedValue() as String
       inputSources[sourceID] = inputSource
     }
     return inputSources
-  }()
+  }
 
   func enabledModes() -> [InputMode] {
     var enabledModes = Set<InputMode>()
@@ -40,13 +41,13 @@ final class SquirrelInstaller {
   }
 
   func register() {
-    let enabledInputModes = enabledModes()
-    if !enabledInputModes.isEmpty {
-      print("User already registered Squirrel method(s): \(enabledInputModes.map { $0.rawValue })")
-      return
+    let status = TISRegisterInputSource(SquirrelApp.appDir as CFURL)
+    let appPath = SquirrelApp.appDir.path(percentEncoded: false)
+    if status == noErr {
+      print("Registered input source from \(appPath)")
+    } else {
+      print("Failed to register input source from \(appPath) (status: \(status))")
     }
-    TISRegisterInputSource(SquirrelApp.appDir as CFURL)
-    print("Registered input source from \(SquirrelApp.appDir)")
   }
 
   func enable(modes: [InputMode] = []) {
@@ -77,10 +78,12 @@ final class SquirrelInstaller {
       }
     }
     for (mode, inputSource) in getInputSource(modes: [modeToSelect]) {
-      if let enabled = getBool(for: inputSource, key: kTISPropertyInputSourceIsEnabled),
-         let selectable = getBool(for: inputSource, key: kTISPropertyInputSourceIsSelectCapable),
-         let selected = getBool(for: inputSource, key: kTISPropertyInputSourceIsSelected),
-         enabled && selectable && !selected {
+      let enabled = getBool(for: inputSource, key: kTISPropertyInputSourceIsEnabled) ?? false
+      let selectable = getBool(for: inputSource, key: kTISPropertyInputSourceIsSelectCapable) ?? false
+      let selected = getBool(for: inputSource, key: kTISPropertyInputSourceIsSelected) ?? false
+      if selected {
+        print("Input source already selected: \(mode.rawValue)")
+      } else if enabled && selectable {
         let error = TISSelectInputSource(inputSource)
         print("Selection \(error == noErr ? "succeeds" : "fails") for input source: \(mode.rawValue)")
       } else {
@@ -90,9 +93,11 @@ final class SquirrelInstaller {
   }
 
   static func currentInputSourceID() -> String? {
-    let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
-    let idRef = TISGetInputSourceProperty(source, kTISPropertyInputSourceID)
-    return unsafeBitCast(idRef, to: CFString?.self) as String?
+    guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+          let idRef = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+      return nil
+    }
+    return Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
   }
 
   func disable(modes: [InputMode] = []) {
@@ -106,6 +111,7 @@ final class SquirrelInstaller {
   }
 
   private func getInputSource(modes: [InputMode]) -> [InputMode: TISInputSource] {
+    let inputSources = fetchInputSources()
     var matchingSources = [InputMode: TISInputSource]()
     for mode in modes {
       if let inputSource = inputSources[mode.rawValue] {
@@ -116,8 +122,7 @@ final class SquirrelInstaller {
   }
 
   private func getBool(for inputSource: TISInputSource, key: CFString!) -> Bool? {
-    let enabledRef = TISGetInputSourceProperty(inputSource, key)
-    guard let enabled = unsafeBitCast(enabledRef, to: CFBoolean?.self) else { return nil }
-    return CFBooleanGetValue(enabled)
+    guard let valueRef = TISGetInputSourceProperty(inputSource, key) else { return nil }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(valueRef).takeUnretainedValue())
   }
 }

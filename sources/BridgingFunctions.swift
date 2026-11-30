@@ -8,6 +8,7 @@
 import Foundation
 
 protocol DataSizeable {
+  init()
   // swiftlint:disable:next identifier_name
   var data_size: Int32 { get set }
 }
@@ -20,12 +21,8 @@ extension RimeModule: DataSizeable {}
 
 extension DataSizeable {
   static func rimeStructInit() -> Self {
-    let valuePointer = UnsafeMutablePointer<Self>.allocate(capacity: 1)
-    memset(valuePointer, 0, MemoryLayout<Self>.size)
-    var value = valuePointer.move()
-    valuePointer.deallocate()
-    let offset = MemoryLayout.size(ofValue: \Self.data_size)
-    value.data_size = Int32(MemoryLayout<Self>.size - offset)
+    var value = Self()
+    value.data_size = Int32(MemoryLayout<Self>.size - MemoryLayout<Int32>.size)
     return value
   }
 
