@@ -19,6 +19,7 @@ final class SquirrelConfig {
   private var boolCache: [String: Bool?] = [:]
   private var doubleCache: [String: CGFloat?] = [:]
   private var stringCache: [String: String?] = [:]
+  private var stringListCache: [String: [String]] = [:]
   private var colorCache: [ColorCacheKey: NSColor?] = [:]
   private var appOptionsCache: [String: [String: Bool]] = [:]
   private var config: RimeConfig = .init()
@@ -48,6 +49,7 @@ final class SquirrelConfig {
     boolCache.removeAll()
     doubleCache.removeAll()
     stringCache.removeAll()
+    stringListCache.removeAll()
     colorCache.removeAll()
     appOptionsCache.removeAll()
   }
@@ -103,6 +105,29 @@ final class SquirrelConfig {
       return value
     }
     return baseConfig?.getString(option)
+  }
+
+  func getStringList(_ option: String) -> [String] {
+    guard isOpen else { return [] }
+    if let cached = stringListCache[option] {
+      return cached
+    }
+    var iterator = RimeConfigIterator()
+    let result: [String]
+    if rimeAPI.config_begin_list(&iterator, &config, option) {
+      var list = [String]()
+      while rimeAPI.config_next(&iterator) {
+        if let path = iterator.path, let cstr = rimeAPI.config_get_cstring(&config, path) {
+          list.append(String(cString: cstr))
+        }
+      }
+      rimeAPI.config_end(&iterator)
+      result = list
+    } else {
+      result = baseConfig?.getStringList(option) ?? []
+    }
+    stringListCache[option] = result
+    return result
   }
 
   func getColor(_ option: String, inSpace colorSpace: SquirrelTheme.RimeColorSpace) -> NSColor? {

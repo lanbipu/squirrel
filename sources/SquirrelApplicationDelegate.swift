@@ -9,6 +9,7 @@ import UserNotifications
 import Sparkle
 import AppKit
 import InputMethodKit
+import QuartzCore
 
 final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate, UNUserNotificationCenterDelegate {
   static let rimeWikiURL = URL(string: "https://github.com/rime/home/wiki")!
@@ -21,6 +22,14 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     "en_dicts/en.dict.yaml",
     "en_dicts/cn_en.txt"
   ]
+  private static let ignoredActivationApps: Set<String> = [
+    "com.apple.loginwindow",
+    "com.apple.dock",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.SecurityAgent"
+  ]
 
   let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   var config: SquirrelConfig?
@@ -28,6 +37,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   var enableNotifications = false
   var showStatusIcon: Bool = true
   var statusItem: NSStatusItem?
+  var slashCommandConfig = SlashCommandConfig()
+  var asciiPassthroughPolicy = AsciiPassthroughPolicy()
+  var launcherApps: Set<String> = []
+  private let tisSelector: TISInputSourceSelector
+  let chineseAppSwitcher: ChineseAppSwitcher
   private var loadedSchemaID: String?
   private var hasSchemaStyleOverride = false
   private var isRimeRunning = false
@@ -35,6 +49,13 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   private var distributedObservers: [NSObjectProtocol] = []
   private let syncBackupQueue = DispatchQueue(label: "im.rime.inputmethod.Squirrel.syncBackup", qos: .utility)
   lazy var updateController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+
+  override init() {
+    let selector = TISInputSourceSelector()
+    self.tisSelector = selector
+    self.chineseAppSwitcher = ChineseAppSwitcher(selector: selector)
+    super.init()
+  }
   var hasUpdateFeed: Bool {
     Self.hasUpdateFeed(in: .main)
   }
@@ -86,6 +107,12 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     setupRime()
     startRime(fullCheck: false)
     loadSettings()
+    let isSquirrel = (tisSelector.currentInputSourceID() ?? "").hasPrefix(ChineseAppSwitcher.squirrelPrefix)
+    asciiPassthroughPolicy.noteInputSource(isSquirrel: isSquirrel, userInitiated: false, now: CACurrentMediaTime())
+    let warmID = chineseAppSwitcher.chineseID
+    DispatchQueue.main.async { [weak self] in
+      self?.tisSelector.warmUp(id: warmID)
+    }
     print("Squirrel reporting!")
   }
 
@@ -96,6 +123,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    chineseAppSwitcher.cancel()
     let workspaceCenter = NSWorkspace.shared.notificationCenter
     for observer in workspaceObservers {
       workspaceCenter.removeObserver(observer)
@@ -118,6 +146,41 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     shutdownRime()
   }
 
+  func clientActivated(bundleID: String) -> Bool {
+    guard !bundleID.isEmpty else { return false }
+    let now = CACurrentMediaTime()
+    let programmatic = chineseAppSwitcher.isProgrammaticSwitch(at: now)
+    chineseAppSwitcher.squirrelClientActivated(bundleID)
+    return asciiPassthroughPolicy.clientActivated(bundleID, programmaticSwitch: programmatic, now: now)
+  }
+
+  func handleInputSourceChanged(isSquirrel: Bool, now: TimeInterval = CACurrentMediaTime()) {
+    if !isSquirrel {
+      chineseAppSwitcher.noteSwitchedAwayFromSquirrel()
+    }
+    asciiPassthroughPolicy.noteInputSource(
+      isSquirrel: isSquirrel,
+      userInitiated: !chineseAppSwitcher.isProgrammaticSwitch(at: now),
+      now: now
+    )
+    updateStatusItemVisibility(isSquirrel: isSquirrel)
+    if !isSquirrel {
+      finalizeStrandedComposition()
+    }
+  }
+
+  func handleAppActivated(bundleID: String) {
+    guard !bundleID.isEmpty else { return }
+    if bundleID == Bundle.main.bundleIdentifier ||
+        bundleID == ChineseAppSwitcher.squirrelPrefix ||
+        launcherApps.contains(bundleID) ||
+        Self.ignoredActivationApps.contains(bundleID) {
+      return
+    }
+    asciiPassthroughPolicy.noteAppActivated(bundleID)
+    chineseAppSwitcher.appActivated(bundleID)
+  }
+
   func updateStatusIcon(asciiMode: Bool, schemaLabel: String?) {
     guard showStatusIcon else { return }
     if Thread.isMainThread {
@@ -131,6 +194,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func deploy() {
     print("Start maintenance...")
+    chineseAppSwitcher.cancel()
     panel?.hide()
     self.shutdownRime()
     self.startRime(fullCheck: true)
@@ -330,27 +394,49 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     print("Initializing la rime...")
     rimeAPI.initialize(nil)
     isRimeRunning = true
-    if rimeAPI.start_maintenance(fullCheck) {
-      _ = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
-    }
+    _ = rimeAPI.start_maintenance(fullCheck)
+    // Always check squirrel.yaml against squirrel.custom.yaml so cold launch after
+    // external rime_deployer --build picks up custom frontend settings automatically.
+    _ = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
   }
 
   func loadSettings() {
     loadedSchemaID = nil
     hasSchemaStyleOverride = false
+    slashCommandConfig = SlashCommandConfig()
+    launcherApps = []
+    asciiPassthroughPolicy.config = AsciiPassthroughConfig()
+    chineseAppSwitcher.cancel()
+    chineseAppSwitcher.apps = []
+    chineseAppSwitcher.verifyBounce = false
+    chineseAppSwitcher.chineseID = AutoSwitchSettings.defaultChineseID
+    chineseAppSwitcher.asciiID = AutoSwitchSettings.defaultAsciiID
     config = SquirrelConfig()
     guard let config = config, config.openBaseConfig() else {
       refreshStatusItem()
+      panel?.inputController?.refreshDirectAsciiState()
       return
     }
 
     enableNotifications = config.getString("show_notifications_when") != "never"
     showStatusIcon = config.getBool("status_icon/show") ?? true
+    slashCommandConfig = SlashCommandConfig.load(from: config)
+    let autoSwitch = AutoSwitchSettings.load(from: config)
+    launcherApps = autoSwitch.launcherApps
+    asciiPassthroughPolicy.config = AsciiPassthroughConfig(
+      enabled: autoSwitch.enabled,
+      apps: autoSwitch.passthroughApps
+    )
+    chineseAppSwitcher.apps = autoSwitch.chineseApps
+    chineseAppSwitcher.verifyBounce = autoSwitch.verifyBounce
+    chineseAppSwitcher.chineseID = autoSwitch.chineseID
+    chineseAppSwitcher.asciiID = autoSwitch.asciiID
     refreshStatusItem()
     if let panel = panel {
       panel.load(config: config, forDarkMode: false)
       panel.load(config: config, forDarkMode: true)
     }
+    panel?.inputController?.refreshDirectAsciiState()
   }
 
   func loadSettings(for schemaID: String) {
@@ -409,6 +495,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     workspaceObservers.append(
       center.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: nil) { [weak self] notification in
         self?.workspaceWillPowerOff(notification)
+      }
+    )
+    workspaceObservers.append(
+      center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
+        self?.handleAppActivated(notification)
       }
     )
 
@@ -584,12 +675,17 @@ private extension SquirrelApplicationDelegate {
   @objc func inputSourceChanged(_: Notification) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
-      let isSquirrel = (SquirrelInstaller.currentInputSourceID() ?? "").hasPrefix("im.rime.inputmethod.Squirrel")
-      self.updateStatusItemVisibility(isSquirrel: isSquirrel)
-      if !isSquirrel {
-        self.finalizeStrandedComposition()
-      }
+      let isSquirrel = (self.tisSelector.currentInputSourceID() ?? "").hasPrefix(ChineseAppSwitcher.squirrelPrefix)
+      self.handleInputSourceChanged(isSquirrel: isSquirrel, now: CACurrentMediaTime())
     }
+  }
+
+  func handleAppActivated(_ notification: Notification) {
+    guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+          let bundleID = app.bundleIdentifier else {
+      return
+    }
+    handleAppActivated(bundleID: bundleID)
   }
 
   func updateStatusItemVisibility(isSquirrel: Bool? = nil) {

@@ -6,6 +6,7 @@
 //
 
 import InputMethodKit
+import QuartzCore
 
 final class SquirrelInputController: IMKInputController {
   private static let keyRollOver = 50
@@ -32,8 +33,18 @@ final class SquirrelInputController: IMKInputController {
   private var chordTimer: Timer?
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
+  private var slashTracker = SlashCommandTracker()
+  private var isDirectAsciiClient = false
+  private var clientActivationGeneration: UInt64 = 0
   private var notificationObservers: [NSObjectProtocol] = []
   private var pendingReservedComments: [ReservedPropertyKey: Set<Int>?] = [:]
+
+  func refreshDirectAsciiState() {
+    isDirectAsciiClient = NSApp.squirrelAppDelegate.clientActivated(bundleID: currentApp)
+    if !NSApp.squirrelAppDelegate.slashCommandConfig.enabled {
+      slashTracker.resetToStart()
+    }
+  }
 
   // swiftlint:disable:next cyclomatic_complexity
   override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -53,6 +64,9 @@ final class SquirrelInputController: IMKInputController {
       if session == 0 {
         return false
       }
+      clientActivationGeneration &+= 1
+      slashTracker.resetClientSession()
+      refreshDirectAsciiState()
     }
 
     syncClientAppIfNeeded()
@@ -104,9 +118,36 @@ final class SquirrelInputController: IMKInputController {
       }
 
     case .keyDown:
+      if isDirectAsciiClient {
+        break
+      }
+      let slashConfig = NSApp.squirrelAppDelegate.slashCommandConfig
       // Let client apps handle Command shortcuts.
       if modifiers.contains(.command) {
+        if slashConfig.enabled {
+          slashTracker.noteModified(
+            keyCode: event.keyCode,
+            characters: event.charactersIgnoringModifiers,
+            modifiers: modifiers
+          )
+        }
         break
+      }
+      if slashConfig.enabled {
+        let decision = slashTracker.evaluateKeyDown(
+          keyCode: event.keyCode,
+          characters: event.characters,
+          charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+          modifiers: modifiers,
+          now: CACurrentMediaTime(),
+          config: slashConfig,
+          canTrigger: { self.preedit.isEmpty && !self.rimeAPI.get_option(self.session, "ascii_mode") },
+          preceding: { self.querySlashContext() },
+          location: { self.queryCaretLocation() }
+        )
+        if decision == .passthrough {
+          break
+        }
       }
 
       let keyCode = event.keyCode
@@ -130,6 +171,13 @@ final class SquirrelInputController: IMKInputController {
         if !isIdleUnhandled {
           rimeUpdate()
         }
+      }
+      if slashConfig.enabled && !handled && preedit.isEmpty {
+        slashTracker.noteUnhandledKeyDown(
+          keyCode: keyCode,
+          characters: modifiers.isDisjoint(with: [.control, .option]) ? event.characters : event.charactersIgnoringModifiers,
+          modifiers: modifiers
+        )
       }
 
     default:
@@ -219,9 +267,7 @@ final class SquirrelInputController: IMKInputController {
     // modifiers from the session-wide hardware state so subsequent transitions
     // neither drop real presses/releases nor emit phantom ones.
     lastModifiers = Self.modifierFlags(from: CGEventSource.flagsState(.combinedSessionState))
-    if session != 0 && rimeAPI.find_session(session) {
-      syncClientAppIfNeeded()
-    }
+    syncClientAppIfNeeded(refreshDirectAscii: false)
     preedit = ""
     selRange = NSRange(location: 0, length: 0)
     caretPos = 0
@@ -231,6 +277,9 @@ final class SquirrelInputController: IMKInputController {
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
       NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
     }
+    clientActivationGeneration &+= 1
+    slashTracker.resetClientSession()
+    refreshDirectAsciiState()
   }
 
   override init!(server: IMKServer!, delegate: Any!, client: Any!) {
@@ -263,6 +312,9 @@ final class SquirrelInputController: IMKInputController {
     clearChord()
     hidePalettes()
     commitComposition(sender)
+    clientActivationGeneration &+= 1
+    slashTracker.resetClientSession()
+    isDirectAsciiClient = false
     if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
       panel.inputController = nil
     }
@@ -455,14 +507,59 @@ private extension SquirrelInputController {
     }
   }
 
-  func syncClientAppIfNeeded() {
+  func syncClientAppIfNeeded(refreshDirectAscii: Bool = true) {
     let currentClientObject = self.client as AnyObject?
     if currentClientObject !== lastClientObject || currentApp.isEmpty {
       lastClientObject = currentClientObject
       if let app = self.client?.bundleIdentifier(), currentApp != app {
         currentApp = app
-        updateAppOptions()
+        if session != 0 && rimeAPI.find_session(session) {
+          updateAppOptions()
+        }
+        if refreshDirectAscii {
+          clientActivationGeneration &+= 1
+          slashTracker.resetClientSession()
+          refreshDirectAsciiState()
+        }
       }
+    }
+  }
+
+  func queryCaretLocation() -> Int? {
+    guard let client = client else { return nil }
+    let range = client.selectedRange()
+    guard range.location != NSNotFound, range.location >= 0 else { return nil }
+    return range.location
+  }
+
+  func querySlashContext() -> (SlashPrecedingContext, Int?) {
+    guard let client = client else { return (.unavailable, nil) }
+    let range = client.selectedRange()
+    guard range.location != NSNotFound, range.location >= 0 else { return (.unavailable, nil) }
+    if range.location == 0 {
+      return (range.length > 0 ? .lineStart : .locationZero, 0)
+    }
+    let prevRange = NSRange(location: range.location - 1, length: 1)
+    if let str = client.attributedSubstring(from: prevRange)?.string, let ch = str.last {
+      return (.character(ch), range.location)
+    }
+    return (.unavailable, range.location)
+  }
+
+  // Sample selectedRange once asynchronously after a commit so native clients that report
+  // real caret offsets (> 0) earn trust for location == 0 (mouse Send / empty box), while
+  // bogus-zero terminals and draining xterm.js helper textareas stay on the shadow tail.
+  func scheduleCaretTrustProbe(forCommittedText text: String) {
+    guard NSApp.squirrelAppDelegate.slashCommandConfig.enabled,
+          !isDirectAsciiClient,
+          !text.isEmpty,
+          !text.allSatisfy(\.isNewline) else {
+      return
+    }
+    let gen = clientActivationGeneration
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.clientActivationGeneration == gen, self.preedit.isEmpty else { return }
+      self.slashTracker.noteObservedCaretLocation(self.queryCaretLocation())
     }
   }
 
@@ -724,6 +821,8 @@ private extension SquirrelInputController {
     }
 
     client.insertText(string, replacementRange: .empty)
+    slashTracker.noteCommittedText(string)
+    scheduleCaretTrustProbe(forCommittedText: string)
     preedit = ""
     selRange = NSRange(location: 0, length: 0)
     caretPos = 0

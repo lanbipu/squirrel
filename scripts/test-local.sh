@@ -462,6 +462,12 @@ app_options:
     vim_mode: true
   com.google.Chrome:
     inline: true
+test_lists:
+  normal:
+    - alpha
+    - beta
+    - gamma
+  empty: []
 YAML
 
   cat > "$test_rime_dir/build/test_overlay.schema.yaml" <<'YAML'
@@ -472,6 +478,8 @@ style:
   corner_radius: 9.0
   back_color: not_a_valid_color
   candidate_text_color: 0x3E3C3C
+test_lists:
+  empty: []
 YAML
 
   cat > "$test_rime_dir/build/test_macos_light.schema.yaml" <<'YAML'
@@ -481,6 +489,66 @@ schema:
 style:
   color_scheme: macos_light
   color_scheme_dark: macos_light
+YAML
+
+  cat > "$test_rime_dir/build/test_policy_on.schema.yaml" <<'YAML'
+schema:
+  schema_id: test_policy_on
+  name: TestPolicyOn
+slash_command:
+  enable: true
+  trigger_after_space: false
+  trigger_after_punct: true
+  idle_timeout: 22
+auto_switch:
+  enable: true
+  verify_bounce: true
+  ascii_input_source: com.apple.keylayout.US
+  chinese_input_source: im.rime.inputmethod.Squirrel.Hans
+  launcher_apps:
+    - com.apple.Spotlight
+  ascii_apps:
+    - com.apple.Terminal
+    - org.blenderfoundation.blender
+  chinese_apps:
+    - com.tencent.xinWeChat
+    - com.apple.Notes
+YAML
+
+  cat > "$test_rime_dir/build/test_policy_off.schema.yaml" <<'YAML'
+schema:
+  schema_id: test_policy_off
+  name: TestPolicyOff
+slash_command:
+  enable: false
+  idle_timeout: -5
+auto_switch:
+  enable: false
+  launcher_apps:
+    - com.apple.Spotlight
+  ascii_apps:
+    - com.apple.Terminal
+  chinese_apps:
+    - com.tencent.xinWeChat
+YAML
+
+  cat > "$test_rime_dir/build/test_policy_conflict.schema.yaml" <<'YAML'
+schema:
+  schema_id: test_policy_conflict
+  name: TestPolicyConflict
+slash_command:
+  enable: true
+  idle_timeout: 0
+auto_switch:
+  enable: true
+  launcher_apps:
+    - com.apple.Spotlight
+  ascii_apps:
+    - com.apple.Terminal
+  chinese_apps:
+    - com.apple.Spotlight
+    - com.apple.Terminal
+    - com.tencent.xinWeChat
 YAML
 
   cat > "$swift_test_src" <<'SWIFT'
@@ -622,10 +690,24 @@ func runAllTests() {
     let appOpts = base.getAppOptions("com.apple.Terminal")
     expect(appOpts["no_inline"] == true && appOpts["vim_mode"] == false, "SquirrelConfig: getAppOptions cached read")
 
+    // getStringList: normal, missing, empty, cached, overlay fallback, close()
+    expect(base.getStringList("test_lists/normal") == ["alpha", "beta", "gamma"],
+           "SquirrelConfig: getStringList reads YAML string list")
+    expect(base.getStringList("test_lists/normal") == ["alpha", "beta", "gamma"],
+           "SquirrelConfig: getStringList cached second read matches")
+    expect(base.getStringList("test_lists/missing").isEmpty && base.getStringList("test_lists/missing").isEmpty,
+           "SquirrelConfig: getStringList missing key returns [] and caches")
+    expect(base.getStringList("test_lists/empty").isEmpty && base.getStringList("test_lists/empty").isEmpty,
+           "SquirrelConfig: getStringList empty list returns [] and caches")
+
     let overlay = SquirrelConfig()
     expect(overlay.open(schemaID: "test_overlay", baseConfig: base), "SquirrelConfig: open overlay schema")
     expect(overlay.getDouble("style/corner_radius") == 9.0, "SquirrelConfig: overlay overrides double")
     expect(overlay.getString("style/font_face") == "PingFang SC-Regular", "SquirrelConfig: overlay falls back to base string")
+    expect(overlay.getStringList("test_lists/normal") == ["alpha", "beta", "gamma"],
+           "SquirrelConfig: getStringList falls back to baseConfig when absent locally")
+    expect(overlay.getStringList("test_lists/empty").isEmpty,
+           "SquirrelConfig: getStringList handles local empty list")
     expect(overlay.getColor("style/back_color", inSpace: .sRGB) == nil,
            "SquirrelConfig: malformed overlay color does NOT fall through to baseConfig")
     expect(overlay.getColor("style/candidate_text_color", inSpace: .sRGB) != nil,
@@ -634,8 +716,55 @@ func runAllTests() {
     overlay.close()
     expect(!overlay.isOpen, "SquirrelConfig: close() sets isOpen=false")
     expect(overlay.getDouble("style/corner_radius") == nil && overlay.getString("style/font_face") == nil &&
-           overlay.getColor("style/candidate_text_color", inSpace: .sRGB) == nil && overlay.getAppOptions("com.apple.Terminal").isEmpty,
+           overlay.getColor("style/candidate_text_color", inSpace: .sRGB) == nil &&
+           overlay.getAppOptions("com.apple.Terminal").isEmpty && overlay.getStringList("test_lists/normal").isEmpty,
            "SquirrelConfig: closed config returns nil/empty and clears caches")
+
+    // SlashCommandConfig & AutoSwitchSettings loading: defaults, bad timeout, enable:false, conflicts
+    let defSlash = SlashCommandConfig.load(from: base)
+    let defAuto = AutoSwitchSettings.load(from: base)
+    expect(!defSlash.enabled && defSlash.triggerAfterSpace && defSlash.triggerAfterPunct && defSlash.idleTimeout == 15,
+           "SlashCommandConfig: defaults when section absent")
+    expect(!defAuto.enabled && !defAuto.verifyBounce && defAuto.launcherApps.isEmpty && defAuto.passthroughApps.isEmpty && defAuto.chineseApps.isEmpty &&
+           defAuto.asciiID == "com.apple.keylayout.ABC" && defAuto.chineseID == "im.rime.inputmethod.Squirrel.Hans",
+           "AutoSwitchSettings: defaults when section absent")
+
+    let onCfg = SquirrelConfig()
+    expect(onCfg.open(schemaID: "test_policy_on", baseConfig: nil), "Config: open test_policy_on")
+    let onSlash = SlashCommandConfig.load(from: onCfg)
+    var onWarnings = [String]()
+    let onAuto = AutoSwitchSettings.load(from: onCfg) { onWarnings.append($0) }
+    expect(onSlash.enabled && !onSlash.triggerAfterSpace && onSlash.triggerAfterPunct && onSlash.idleTimeout == 22,
+           "SlashCommandConfig: parses explicit enable/trigger/timeout values")
+    expect(onAuto.enabled && onAuto.verifyBounce && onAuto.asciiID == "com.apple.keylayout.US" &&
+           onAuto.launcherApps == ["com.apple.Spotlight"] &&
+           onAuto.passthroughApps == ["com.apple.Spotlight", "com.apple.Terminal", "org.blenderfoundation.blender"] &&
+           onAuto.chineseApps == ["com.tencent.xinWeChat", "com.apple.Notes"] && onWarnings.isEmpty,
+           "AutoSwitchSettings: parses enabled lists and verify_bounce without warnings")
+    onCfg.close()
+
+    let offCfg = SquirrelConfig()
+    expect(offCfg.open(schemaID: "test_policy_off", baseConfig: nil), "Config: open test_policy_off")
+    let offSlash = SlashCommandConfig.load(from: offCfg)
+    let offAuto = AutoSwitchSettings.load(from: offCfg)
+    expect(!offSlash.enabled && offSlash.idleTimeout == 15,
+           "SlashCommandConfig: negative idle_timeout falls back to 15")
+    expect(!offAuto.enabled && !offAuto.verifyBounce && offAuto.launcherApps.isEmpty && offAuto.passthroughApps.isEmpty && offAuto.chineseApps.isEmpty,
+           "AutoSwitchSettings: enable=false yields empty app sets")
+    offCfg.close()
+
+    let conflictCfg = SquirrelConfig()
+    expect(conflictCfg.open(schemaID: "test_policy_conflict", baseConfig: nil), "Config: open test_policy_conflict")
+    let zeroTimeoutSlash = SlashCommandConfig.load(from: conflictCfg)
+    var conflictWarnings = [String]()
+    let conflictAuto = AutoSwitchSettings.load(from: conflictCfg) { conflictWarnings.append($0) }
+    expect(zeroTimeoutSlash.enabled && zeroTimeoutSlash.idleTimeout == 15,
+           "SlashCommandConfig: zero idle_timeout falls back to 15")
+    expect(!conflictAuto.verifyBounce && conflictAuto.passthroughApps == ["com.apple.Spotlight", "com.apple.Terminal"] &&
+           conflictAuto.chineseApps == ["com.tencent.xinWeChat"] && conflictWarnings.count == 2,
+           "AutoSwitchSettings: passthrough wins over chinese_apps on conflict, verifyBounce defaults false (\(conflictWarnings.count))")
+    conflictCfg.close()
+
     base.close()
   }
 
@@ -1067,6 +1196,676 @@ func runAllTests() {
     try? fm.removeItem(at: tmpSyncRoot)
   }
 
+  // --- 10. SlashCommandTracker state machine, AsciiPassthroughPolicy, ChineseAppSwitcher & real SquirrelInputController integration ---
+  do {
+    final class SlashSim {
+      var tracker = SlashCommandTracker()
+      var text: [Character] = []
+      var now: TimeInterval = 100.0
+      var mode = "native"
+      var queries = 0
+      var cfg = SlashCommandConfig(enabled: true)
+
+      func ctx() -> (SlashPrecedingContext, Int?) {
+        queries += 1
+        if mode == "term" { return (.locationZero, 0) }
+        if mode == "na" { return (.unavailable, nil) }
+        return (text.isEmpty ? .locationZero : .character(text.last!), text.count)
+      }
+
+      func loc() -> Int? {
+        queries += 1
+        if mode == "term" { return 0 }
+        if mode == "na" { return nil }
+        return text.count
+      }
+
+      @discardableResult
+      func key(_ code: Int, _ s: String?, _ mods: NSEvent.ModifierFlags = []) -> SlashKeyDecision {
+        now += 0.2
+        let d = tracker.evaluateKeyDown(
+          keyCode: UInt16(code),
+          characters: s,
+          charactersIgnoringModifiers: s,
+          modifiers: mods,
+          now: now,
+          config: cfg,
+          canTrigger: { true },
+          preceding: ctx,
+          location: loc
+        )
+        if d == .processNormally && !mods.contains(.command) {
+          if s == "/" {
+            commit("/")
+          } else {
+            tracker.noteUnhandledKeyDown(keyCode: UInt16(code), characters: s, modifiers: mods)
+          }
+          if code == kVK_Delete { _ = text.popLast() }
+          if let c = s?.first, c.isNumber || c == " " { text.append(c) }
+          if code == kVK_Return { text = [] }
+        } else if d == .passthrough && mods.isEmpty {
+          if code == kVK_Delete {
+            _ = text.popLast()
+          } else if code == kVK_Return {
+            text = []
+          } else if let c = s?.first, c != "\t", c != "\u{1b}",
+                    ![kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow].contains(code) {
+            text.append(c)
+          }
+        }
+        return d
+      }
+
+      func type(_ s: String) -> [SlashKeyDecision] {
+        s.map { key($0 == " " ? kVK_Space : ($0 == "/" ? kVK_ANSI_Slash : kVK_ANSI_P), String($0)) }
+      }
+
+      func commit(_ s: String) {
+        text += Array(s)
+        tracker.noteCommittedText(s)
+      }
+
+      func pass(_ s: String) -> Bool {
+        type(s).allSatisfy { $0 == .passthrough }
+      }
+    }
+
+    for mode in ["native", "term", "na"] {
+      func makeSim() -> SlashSim { let s = SlashSim(); s.mode = mode; return s }
+      var s = makeSim()
+      expect(s.pass("/plan "), "Slash[\(mode)]: /plan + space passthrough")
+      expect(!s.tracker.isActive, "Slash[\(mode)]: exits on space")
+      expect(s.pass("/x"), "Slash[\(mode)]: retriggers after space")
+
+      s = makeSim(); s.commit("男")
+      expect(!s.pass("/") && !s.tracker.isActive, "Slash[\(mode)]: 男/ does not trigger")
+
+      s = makeSim(); _ = s.type("2026")
+      expect(!s.pass("/"), "Slash[\(mode)]: 2026/ does not trigger")
+      _ = s.type("12")
+      expect(!s.pass("/"), "Slash[\(mode)]: 2026/12/ does not trigger")
+
+      s = makeSim(); s.commit("请执行"); _ = s.type(" ")
+      expect(s.pass("/compact"), "Slash[\(mode)]: space + /compact triggers")
+
+      for p in ["：", "（", "，", "、", "“"] {
+        s = makeSim(); s.commit("打开" + p)
+        expect(s.pass("/tmp"), "Slash[\(mode)]: open punct \(p)/tmp triggers")
+      }
+      for p in ["）", "”", "》"] {
+        s = makeSim(); s.commit("男" + p)
+        expect(!s.pass("/"), "Slash[\(mode)]: closing punct \(p)/ does not trigger")
+      }
+
+      s = makeSim(); s.commit("~")
+      expect(s.pass("/Library/Rime"), "Slash[\(mode)]: ~/Library/Rime triggers")
+      s.key(kVK_Tab, "\t")
+      expect(s.tracker.isActive, "Slash[\(mode)]: Tab keeps pathLike ~/ active")
+
+      s = makeSim(); _ = s.pass("/pl"); s.key(kVK_Tab, "\t")
+      expect(!s.tracker.isActive, "Slash[\(mode)]: Tab exits command mode")
+
+      s = makeSim()
+      expect(s.pass("/usr/lo"), "Slash[\(mode)]: /usr/lo enters pathLike")
+      s.key(kVK_Tab, "\t"); s.text += Array("cal/")
+      expect(s.pass("bin"), "Slash[\(mode)]: path Tab continues passthrough")
+
+      s = makeSim(); s.commit("你好世界"); s.key(kVK_Delete, "\u{7f}")
+      expect(!s.pass("/"), "Slash[\(mode)]: single backspace does not reset to start")
+
+      s = makeSim(); s.commit("你好"); s.key(kVK_Delete, "\u{7f}"); s.key(kVK_Delete, "\u{7f}")
+      expect(s.pass("/plan"), "Slash[\(mode)]: backspacing all chars restores line start")
+
+      for k in ["c", "u"] {
+        s = makeSim(); s.commit("你好"); s.key(kVK_ANSI_C, k, .control); s.text = []
+        expect(s.pass("/plan"), "Slash[\(mode)]: Ctrl+\(k) resets to start")
+      }
+
+      s = makeSim(); s.commit("你好")
+      s.tracker.noteModified(keyCode: UInt16(kVK_Return), characters: "\r", modifiers: .command)
+      s.text = []
+      expect(s.pass("/plan"), "Slash[\(mode)]: Cmd+Return resets to start")
+
+      // Cmd+A + BackSpace / ForwardDelete / Cmd+X clear field -> resetToStart; Cmd+A + RightArrow / Cmd+C do NOT
+      s = makeSim(); s.commit("你好世界")
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_A), characters: "a", modifiers: .command)
+      s.key(kVK_Delete, "\u{7f}"); s.text = []
+      expect(s.pass("/plan"), "Slash[\(mode)]: Cmd+A + Delete resets to start")
+
+      s = makeSim(); s.commit("你好世界")
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_A), characters: "a", modifiers: .command)
+      s.key(kVK_ForwardDelete, "\u{F728}"); s.text = []
+      expect(s.pass("/plan"), "Slash[\(mode)]: Cmd+A + ForwardDelete resets to start")
+
+      s = makeSim(); s.commit("你好世界")
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_A), characters: "a", modifiers: .command)
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_X), characters: "x", modifiers: .command)
+      s.text = []
+      expect(s.pass("/plan"), "Slash[\(mode)]: Cmd+A + Cmd+X resets to start")
+
+      s = makeSim(); s.commit("你好世界")
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_A), characters: "a", modifiers: .command)
+      s.key(kVK_RightArrow, "\u{F703}")
+      s.key(kVK_Delete, "\u{7f}")
+      expect(!s.pass("/"), "Slash[\(mode)]: Cmd+A + RightArrow + Delete does not reset to start")
+
+      s = makeSim(); s.commit("你好世界")
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_A), characters: "a", modifiers: .command)
+      s.tracker.noteModified(keyCode: UInt16(kVK_ANSI_C), characters: "c", modifiers: .command)
+      s.key(kVK_Delete, "\u{7f}")
+      expect(!s.pass("/"), "Slash[\(mode)]: Cmd+A + Cmd+C + Delete does not reset to start")
+
+      s = makeSim(); s.commit("你好")
+      s.key(kVK_Escape, "\u{1b}"); s.key(kVK_Escape, "\u{1b}"); s.text = []
+      expect(s.pass("/"), "Slash[\(mode)]: double Esc resets to start")
+
+      s = makeSim(); _ = s.pass("/ab")
+      for _ in 0..<3 { s.key(kVK_Delete, "\u{7f}") }
+      expect(!s.tracker.isActive && s.pass("/"), "Slash[\(mode)]: backspacing past / exits and retriggers")
+
+      s = makeSim()
+      expect(s.pass("//") && !s.tracker.isActive, "Slash[\(mode)]: // exits immediately")
+      s = makeSim(); _ = s.pass("/*")
+      expect(!s.tracker.isActive, "Slash[\(mode)]: /* exits immediately")
+
+      s = makeSim(); _ = s.pass("/pl")
+      s.key(kVK_DownArrow, "\u{F701}")
+      expect(s.tracker.isActive, "Slash[\(mode)]: DownArrow stays active")
+      s.key(kVK_Return, "\r")
+      expect(!s.tracker.isActive && s.pass("/"), "Slash[\(mode)]: Return exits and resets to start")
+
+      s = makeSim(); _ = s.pass("/pl"); s.now += 16
+      expect(!s.pass("a") && !s.tracker.isActive, "Slash[\(mode)]: idle timeout exits")
+
+      s = makeSim(); _ = s.pass("/pl"); s.key(kVK_ANSI_C, "c", .control)
+      expect(!s.tracker.isActive, "Slash[\(mode)]: Ctrl+C exits active slash mode")
+
+      s = makeSim()
+      expect(s.key(kVK_ANSI_Slash, "?", .shift) == .processNormally && !s.tracker.isActive,
+             "Slash[\(mode)]: Shift+/ (?) does not trigger")
+
+      s = makeSim(); _ = s.type("ni")
+      expect(s.queries == 0, "Slash[\(mode)]: normal typing performs 0 IPC queries")
+
+      s = makeSim(); s.commit("")
+      expect(s.pass("/"), "Slash[\(mode)]: empty commit does not pollute boundary")
+
+      s = makeSim()
+      expect(s.pass("/tmp/a"), "Slash[\(mode)]: /tmp/a activates pathLike")
+      s.key(kVK_ANSI_Backslash, "\\")
+      expect(s.pass(" b") && s.tracker.isActive, "Slash[\(mode)]: escaped space in pathLike stays active")
+    }
+
+    // Native caret drift detection, Chromium lag slack, trusted locationZero & shadow tail overflow
+    var drift = SlashSim(); drift.commit("你好 "); _ = drift.pass("/co"); drift.text += Array("mpact ")
+    expect(!drift.pass("n"), "Slash[drift]: mouse completion jump exits")
+    drift = SlashSim(); drift.commit("你好 "); _ = drift.pass("/co"); drift.text = Array("你")
+    expect(!drift.pass("n"), "Slash[drift]: mouse click before origin exits")
+    drift = SlashSim(); drift.commit("你好 "); _ = drift.pass("/co"); drift.text = Array("你好 ")
+    expect(!drift.pass("n"), "Slash[drift]: client removing slash resets after advance")
+
+    // P2-4: slow Chromium client lags origin by 1-2 chars on '/' -> subsequent keys must NOT false-drift
+    do {
+      var t = SlashCommandTracker()
+      let cfg = SlashCommandConfig(enabled: true)
+      // At '/', real text is "你好 " (len 3) + "/", but lagged client reports origin = 2
+      let d1 = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                 modifiers: [], now: 10.0, config: cfg, canTrigger: { true },
+                                 preceding: { (.character(" "), 2) }, location: { 2 })
+      // At 'p', client caught up to len 4 (= origin 2 + depth 1 + 1) -> within caretSlack (2)
+      let d2 = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_P), characters: "p", charactersIgnoringModifiers: "p",
+                                 modifiers: [], now: 10.1, config: cfg, canTrigger: { true },
+                                 preceding: { (.character("/"), 4) }, location: { 4 })
+      // At 'l', client caught up to len 6 (= origin 2 + depth 2 + 2) -> still within caretSlack (2)
+      let d3 = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_L), characters: "l", charactersIgnoringModifiers: "l",
+                                 modifiers: [], now: 10.2, config: cfg, canTrigger: { true },
+                                 preceding: { (.character("p"), 6) }, location: { 6 })
+      expect(d1 == .passthrough && d2 == .passthrough && d3 == .passthrough && t.isActive,
+             "Slash[drift]: slow Chromium 1-2 char lag does not false-drift")
+      // Jump by +3 beyond origin+depth (e.g. completion menu click) still exits
+      let d4 = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_N), characters: "n", charactersIgnoringModifiers: "n",
+                                 modifiers: [], now: 10.3, config: cfg, canTrigger: { true },
+                                 preceding: { (.character(" "), 8) }, location: { 8 })
+      expect(d4 == .processNormally && !t.isActive,
+             "Slash[drift]: jump > origin+depth+2 still exits slash mode")
+    }
+
+    // P1-2: trusted locationZero after observing caret > 0 (mouse Send, empty box + Cmd+C/arrow, menu-consumed Cmd+A)
+    do {
+      let cfg = SlashCommandConfig(enabled: true)
+      var t = SlashCommandTracker()
+      t.noteCommittedText("你好")
+      t.noteObservedCaretLocation(2) // native client reported caret > 0
+      // Mouse clicked Send -> box is empty without any key event seen by IMK
+      let dSend = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                    modifiers: [], now: 10.0, config: cfg, canTrigger: { true },
+                                    preceding: { (.locationZero, 0) }, location: { 0 })
+      expect(dSend == .passthrough && t.isActive, "Slash[P1-2]: mouse Send emptying trusted native box triggers '/'")
+
+      // Empty box + Cmd+C or LeftArrow still triggers '/' on trusted native client
+      t.resetToUnknown()
+      t.noteModified(keyCode: UInt16(kVK_ANSI_C), characters: "c", modifiers: .command)
+      let dCmdC = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                    modifiers: [], now: 11.0, config: cfg, canTrigger: { true },
+                                    preceding: { (.locationZero, 0) }, location: { 0 })
+      expect(dCmdC == .passthrough && t.isActive, "Slash[P1-2]: empty trusted box after Cmd+C triggers '/'")
+
+      t.resetToUnknown()
+      t.noteUnhandledKeyDown(keyCode: UInt16(kVK_LeftArrow), characters: "\u{F702}", modifiers: [])
+      let dArrow = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                     modifiers: [], now: 12.0, config: cfg, canTrigger: { true },
+                                     preceding: { (.locationZero, 0) }, location: { 0 })
+      expect(dArrow == .passthrough && t.isActive, "Slash[P1-2]: empty trusted box after LeftArrow triggers '/'")
+
+      // Mid-word 男/ on trusted native client reads .character("男") -> still does NOT trigger
+      t.resetToStart()
+      t.noteCommittedText("男")
+      let dMid = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                   modifiers: [], now: 13.0, config: cfg, canTrigger: { true },
+                                   preceding: { (.character("男"), 1) }, location: { 1 })
+      expect(dMid == .processNormally && !t.isActive, "Slash[P1-2]: trusted native client mid-word 男/ stays Chinese")
+
+      // Transition from native editor to draining xterm.js (caret becomes 0 after commit) revokes trust
+      t.noteObservedCaretLocation(0)
+      let dXterm = t.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                     modifiers: [], now: 14.0, config: cfg, canTrigger: { true },
+                                     preceding: { (.locationZero, 0) }, location: { 0 })
+      expect(dXterm == .processNormally && !t.isActive,
+             "Slash[P1-2]: observing caret == 0 after commit revokes locationZero trust (xterm.js/Ghostty safe)")
+
+      // Menu-consumed Cmd+A -> selectedRange(0, length>0) -> .lineStart triggers '/' even before any commit
+      var fresh = SlashCommandTracker()
+      fresh.noteCommittedText("你好")
+      let dSel = fresh.evaluateKeyDown(keyCode: UInt16(kVK_ANSI_Slash), characters: "/", charactersIgnoringModifiers: "/",
+                                       modifiers: [], now: 15.0, config: cfg, canTrigger: { true },
+                                       preceding: { (.lineStart, 0) }, location: { 0 })
+      expect(dSel == .passthrough && fresh.isActive,
+             "Slash[P1-2]: .lineStart (location==0 with length>0 selection) triggers '/' even without prior commit")
+    }
+
+    let overflow = SlashSim(); overflow.mode = "term"
+    overflow.commit(String(repeating: "字", count: 100))
+    for _ in 0..<64 { overflow.key(kVK_Delete, nil) }
+    expect(!overflow.pass("/"), "Slash[overflow]: >64 char commit marks tail base unknown")
+
+    // Idle latency micro-benchmark (< 1 us/key)
+    do {
+      let cfg = SlashCommandConfig(enabled: true)
+      var benchTracker = SlashCommandTracker()
+      let iterations = 1_000_000
+      let t0 = CACurrentMediaTime()
+      for i in 0..<iterations {
+        _ = benchTracker.evaluateKeyDown(
+          keyCode: UInt16(kVK_ANSI_A), characters: "a", charactersIgnoringModifiers: "a",
+          modifiers: [], now: Double(i), config: cfg,
+          canTrigger: { true }, preceding: { (.unavailable, nil) }, location: { nil }
+        )
+      }
+      let nsPerKey = (CACurrentMediaTime() - t0) / Double(iterations) * 1e9
+      expect(nsPerKey < 1000.0,
+             String(format: "SlashCommandTracker: idle evaluateKeyDown latency %.1f ns/key (< 1000 ns)", nsPerKey))
+    }
+
+    // AsciiPassthroughPolicy
+    let launcherID = "com.apple.Spotlight"
+    func makePolicy(_ initialSquirrel: Bool) -> AsciiPassthroughPolicy {
+      var p = AsciiPassthroughPolicy()
+      p.config = AsciiPassthroughConfig(enabled: true, apps: [launcherID, "com.apple.Terminal"])
+      p.noteInputSource(isSquirrel: initialSquirrel, now: 0)
+      return p
+    }
+    var pol = makePolicy(true)
+    expect(pol.clientActivated(launcherID, now: 10), "Policy: Spotlight passthrough on open")
+    expect(pol.clientActivated(launcherID, now: 10), "Policy: duplicate clientActivated is idempotent")
+    expect(pol.clientActivated(launcherID, now: 12), "Policy: refocus stays passthrough")
+    pol.noteInputSource(isSquirrel: false, now: 13)
+    pol.noteInputSource(isSquirrel: true, now: 14)
+    expect(!pol.clientActivated(launcherID, now: 14.02), "Policy: double CapsLock override (note-first)")
+    expect(!pol.clientActivated(launcherID, now: 20), "Policy: override stays sticky in Spotlight")
+    expect(!pol.clientActivated("com.tencent.xinWeChat", now: 21), "Policy: non-listed app returns false")
+    expect(pol.clientActivated(launcherID, now: 22), "Policy: reopening Spotlight resets to passthrough")
+    pol.noteInputSource(isSquirrel: false, now: 23)
+    expect(!pol.clientActivated(launcherID, now: 24), "Policy: double CapsLock override (activate-first)")
+    pol.noteInputSource(isSquirrel: true, now: 24.05)
+    expect(!pol.clientActivated(launcherID, now: 30), "Policy: activate-first override stays sticky")
+
+    pol = makePolicy(false)
+    expect(!pol.clientActivated(launcherID, now: 5), "Policy: ABC -> Spotlight -> single CapsLock yields Chinese")
+    expect(!pol.clientActivated(launcherID, now: 8), "Policy: ABC -> Spotlight override stays sticky")
+    expect(!pol.clientActivated("com.tencent.xinWeChat", now: 9), "Policy: leaving Spotlight clears activeApp")
+    expect(pol.clientActivated(launcherID, now: 10),
+           "Policy[P1-3]: missed TIS notification self-heals after first activation so reopen gets passthrough")
+
+    pol = makePolicy(false)
+    expect(!pol.clientActivated("", now: 5), "Policy[P1-3]: empty bundleID does not falsely mark squirrelSelected")
+    expect(!pol.clientActivated("com.tencent.xinWeChat", now: 6), "Policy[P1-3]: non-passthrough activation self-heals squirrelSelected")
+    expect(pol.clientActivated(launcherID, now: 7), "Policy[P1-3]: Spotlight passthrough works on first open after non-passthrough self-heal")
+
+    pol = makePolicy(false)
+    _ = pol.clientActivated("com.tencent.xinWeChat", programmaticSwitch: true, now: 5)
+    expect(pol.clientActivated(launcherID, now: 5.1),
+           "Policy[P1-3]: programmatic activate-first self-heal preserves Spotlight passthrough within 0.3s")
+
+    pol = makePolicy(false)
+    pol.noteInputSource(isSquirrel: true, userInitiated: false, now: 5)
+    expect(pol.clientActivated(launcherID, now: 5.1), "Policy: programmatic switch does not trigger override")
+
+    pol = makePolicy(true)
+    _ = pol.clientActivated("com.apple.Terminal", now: 5)
+    pol.noteAppActivated("com.apple.Terminal")
+    expect(pol.clientActivated("com.apple.Terminal", now: 6), "Policy: late didActivate for same app is noop")
+    pol.noteInputSource(isSquirrel: false, now: 7)
+    _ = pol.clientActivated("com.apple.Terminal", now: 8)
+    pol.noteInputSource(isSquirrel: true, now: 8)
+    pol.noteAppActivated("com.apple.finder")
+    expect(pol.clientActivated("com.apple.Terminal", now: 9), "Policy: leaving Terminal clears override")
+
+    // ChineseAppSwitcher
+    final class FakeSelector: InputSourceSelecting {
+      var cur = "com.apple.keylayout.ABC"
+      var calls: [String] = []
+      var isSecureInputEnabled = false
+      var ok = true
+      func currentInputSourceID() -> String? { cur }
+      func selectInputSource(id: String) -> Bool {
+        calls.append(id)
+        if ok { cur = id }
+        return ok
+      }
+    }
+    final class FakeClock {
+      var now: TimeInterval = 100.0
+      var queue: [() -> Void] = []
+      func add(_ delay: TimeInterval, _ work: @escaping () -> Void) { queue.append(work) }
+      func tick() { let batch = queue; queue = []; batch.forEach { $0() } }
+    }
+    func makeSwitcher(verifyBounce: Bool = true) -> (FakeSelector, FakeClock, ChineseAppSwitcher, () -> [String]) {
+      let sel = FakeSelector()
+      let clk = FakeClock()
+      var logs: [String] = []
+      let sw = ChineseAppSwitcher(selector: sel, schedule: clk.add, now: { clk.now }, log: { logs.append($0) })
+      sw.apps = ["com.tencent.xinWeChat"]
+      sw.verifyBounce = verifyBounce
+      return (sel, clk, sw, { logs })
+    }
+    let hansID = "im.rime.inputmethod.Squirrel.Hans"
+    let abcID = "com.apple.keylayout.ABC"
+    let wxID = "com.tencent.xinWeChat"
+
+    // P1-1: default verifyBounce == false verifies at 250ms and logs diagnostic without ABC bounce
+    var (sel, clk, sw, logMessages) = makeSwitcher(verifyBounce: false)
+    sw.appActivated(wxID)
+    expect(sel.calls == [hansID] && sw.isSwitching && clk.queue.count == 1,
+           "ChineseAppSwitcher[P1-1]: default verifyBounce=false schedules 250ms verify without bouncing")
+    sw.squirrelClientActivated(wxID); clk.tick()
+    expect(sel.calls == [hansID] && !sw.isSwitching && logMessages().isEmpty,
+           "ChineseAppSwitcher[P1-1]: verified activation under verifyBounce=false logs nothing")
+    expect(sw.isProgrammaticSwitch(at: 100.2) && !sw.isProgrammaticSwitch(at: 100.6),
+           "ChineseAppSwitcher: isProgrammaticSwitch covers async inputSourceChanged race window")
+    sw.noteSwitchedAwayFromSquirrel()
+    expect(!sw.isProgrammaticSwitch(at: 100.2),
+           "ChineseAppSwitcher: noteSwitchedAwayFromSquirrel clears window on manual switch away")
+
+    (sel, clk, sw, logMessages) = makeSwitcher(verifyBounce: false)
+    sw.appActivated(wxID); clk.tick()
+    expect(sel.calls == [hansID] && !sw.isSwitching && clk.queue.isEmpty &&
+           logMessages().count == 1 && logMessages()[0].contains("no text field is focused"),
+           "ChineseAppSwitcher[P1-1]: unverified activation under verifyBounce=false logs notice with 0 ABC bounces")
+
+    (sel, clk, sw, logMessages) = makeSwitcher(verifyBounce: false)
+    sw.appActivated(wxID); sw.noteSwitchedAwayFromSquirrel(); clk.tick()
+    expect(sel.calls == [hansID] && !sw.isSwitching && logMessages().isEmpty,
+           "ChineseAppSwitcher[P1-1]: manual switch away before 250ms cancels pending verify with 0 logs")
+
+    // Opt-in verifyBounce == true: verify / bounce / retry / cancel semantics
+    (sel, clk, sw, logMessages) = makeSwitcher(verifyBounce: true)
+    sw.appActivated(wxID)
+    expect(sel.calls == [hansID], "ChineseAppSwitcher: selects Squirrel on activation")
+    sw.squirrelClientActivated(wxID); clk.tick()
+    expect(sel.calls == [hansID] && !sw.isSwitching && sw.isProgrammaticSwitch(at: 100.1),
+           "ChineseAppSwitcher: verified activation skips bounce while preserving recent programmatic switch window")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sw.appActivated(wxID); clk.tick(); clk.tick()
+    sw.squirrelClientActivated(wxID); clk.tick()
+    expect(sel.calls == [hansID, abcID, hansID] && logMessages().isEmpty,
+           "ChineseAppSwitcher: bounces once via ABC and succeeds on verify")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sw.appActivated(wxID); clk.tick(); clk.tick(); clk.tick(); clk.tick()
+    expect(sel.calls == [hansID, abcID, hansID] && logMessages().count == 1 &&
+           logMessages()[0].contains("after retry") && !sw.isSwitching && clk.queue.isEmpty,
+           "ChineseAppSwitcher: logs once and stops after 1 failed retry")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sw.appActivated(wxID); sel.cur = abcID; clk.tick()
+    expect(sel.calls == [hansID], "ChineseAppSwitcher: respects manual switch back to ABC")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sw.appActivated(wxID); clk.tick(); sw.appActivated("com.apple.finder"); clk.tick()
+    expect(sel.cur == hansID && sel.calls == [hansID, abcID, hansID],
+           "ChineseAppSwitcher: leaving mid-bounce restores Squirrel once")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sw.appActivated(wxID); sw.squirrelClientActivated(wxID); sel.cur = abcID; sw.appActivated(wxID)
+    expect(sel.calls == [hansID], "ChineseAppSwitcher: deduplicates repeated activation of same app")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sel.isSecureInputEnabled = true; sw.appActivated(wxID)
+    expect(sel.calls.isEmpty, "ChineseAppSwitcher: skips switching during secure password input")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sel.cur = hansID; sw.appActivated(wxID)
+    expect(sel.calls.isEmpty, "ChineseAppSwitcher: no-op when already on Squirrel")
+
+    (sel, clk, sw, logMessages) = makeSwitcher()
+    sel.ok = false; sw.appActivated(wxID)
+    expect(clk.queue.isEmpty, "ChineseAppSwitcher: schedules no verify timer if select fails")
+
+    // Real SquirrelInputController + RecordingClient integration tests
+    final class RecordingClient: NSObject, IMKTextInput {
+      let bundleID: String
+      var buffer: String = ""
+      var selectedRangeOverride: NSRange?
+      var selectedRangeQueries = 0
+      var substringQueries = 0
+      var insertedTexts: [String] = []
+      init(bundleID: String) { self.bundleID = bundleID }
+      func insertText(_ string: Any!, replacementRange: NSRange) {
+        let s: String
+        if let str = string as? String { s = str }
+        else if let attr = string as? NSAttributedString { s = attr.string }
+        else { s = "" }
+        insertedTexts.append(s)
+        buffer += s
+      }
+      func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
+      func selectedRange() -> NSRange {
+        selectedRangeQueries += 1
+        if let override = selectedRangeOverride {
+          return override
+        }
+        return NSRange(location: (buffer as NSString).length, length: 0)
+      }
+      func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+      func attributedSubstring(from range: NSRange) -> NSAttributedString! {
+        substringQueries += 1
+        let ns = buffer as NSString
+        guard range.location != NSNotFound, range.location >= 0, range.location + range.length <= ns.length else { return nil }
+        return NSAttributedString(string: ns.substring(with: range))
+      }
+      func length() -> Int { (buffer as NSString).length }
+      func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+      func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
+        lineRect?.pointee = NSRect(x: 200, y: 400, width: 1, height: 18)
+        return [:]
+      }
+      func validAttributesForMarkedText() -> [Any]! { [] }
+      func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
+      func selectMode(_ modeIdentifier: String!) {}
+      func supportsUnicode() -> Bool { true }
+      func bundleIdentifier() -> String! { bundleID }
+      func windowLevel() -> CGWindowLevel { 0 }
+      func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+      func uniqueClientIdentifierString() -> String! { bundleID }
+      func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { "" }
+      func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+    }
+
+    func makeKeyDown(_ chars: String, keyCode: Int, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+      NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+        windowNumber: 0, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+        isARepeat: false, keyCode: UInt16(keyCode)
+      )!
+    }
+
+    delegate.slashCommandConfig = SlashCommandConfig(enabled: true, triggerAfterSpace: true, triggerAfterPunct: true, idleTimeout: 15)
+    delegate.launcherApps = ["com.apple.Spotlight"]
+    delegate.asciiPassthroughPolicy = AsciiPassthroughPolicy()
+    delegate.asciiPassthroughPolicy.config = AsciiPassthroughConfig(
+      enabled: true, apps: ["com.apple.Spotlight", "com.apple.Terminal"]
+    )
+    delegate.asciiPassthroughPolicy.noteInputSource(isSquirrel: true, userInitiated: false, now: 0)
+
+    let ctrl = SquirrelInputController(server: nil, delegate: nil, client: nil)!
+    let spotlightClient = RecordingClient(bundleID: "com.apple.Spotlight")
+    ctrl.activateServer(spotlightClient)
+    let spotlightHandled = ctrl.handle(makeKeyDown("a", keyCode: kVK_ANSI_A), client: spotlightClient)
+    expect(!spotlightHandled && spotlightClient.selectedRangeQueries == 0 && spotlightClient.insertedTexts.isEmpty,
+           "SquirrelInputController: Spotlight passthrough returns false with 0 IPC and 0 Rime commits")
+
+    // Ignored apps (Spotlight, Dock, SecurityAgent, Squirrel itself) must not disturb passthrough state
+    delegate.handleAppActivated(bundleID: "com.apple.Spotlight")
+    delegate.handleAppActivated(bundleID: "com.apple.dock")
+    delegate.handleAppActivated(bundleID: "com.apple.SecurityAgent")
+    delegate.handleAppActivated(bundleID: "im.rime.inputmethod.Squirrel")
+    expect(!ctrl.handle(makeKeyDown("b", keyCode: kVK_ANSI_B), client: spotlightClient),
+           "SquirrelApplicationDelegate: ignored system/launcher apps preserve Spotlight passthrough")
+
+    // Reloading settings with auto_switch disabled refreshes active controller immediately
+    delegate.loadSettings()
+    expect(ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: spotlightClient),
+           "SquirrelApplicationDelegate: loadSettings() refreshes active controller direct-ASCII state")
+    ctrl.deactivateServer(spotlightClient)
+
+    // Re-enable Slash + passthrough for real controller Slash tests
+    delegate.slashCommandConfig = SlashCommandConfig(enabled: true, triggerAfterSpace: true, triggerAfterPunct: true, idleTimeout: 15)
+    delegate.asciiPassthroughPolicy.config = AsciiPassthroughConfig(enabled: true, apps: ["com.apple.Spotlight"])
+
+    let notesClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(notesClient)
+
+    // Normal non-slash typing performs 0 cursor IPC queries
+    _ = ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: notesClient)
+    _ = ctrl.handle(makeKeyDown("i", keyCode: kVK_ANSI_I), client: notesClient)
+    expect(notesClient.selectedRangeQueries == 0 && notesClient.substringQueries == 0,
+           "SquirrelInputController: normal Chinese typing performs 0 cursor IPC queries")
+    // Commit via space, then deactivate and verify reset
+    _ = ctrl.handle(makeKeyDown(" ", keyCode: kVK_Space), client: notesClient)
+    ctrl.deactivateServer(notesClient)
+    let isDirectAfterDeact = (Mirror(reflecting: ctrl).children.first { $0.label == "isDirectAsciiClient" }?.value as? Bool) ?? true
+    expect(!isDirectAfterDeact, "SquirrelInputController: deactivateServer clears isDirectAsciiClient")
+
+    // Fresh activation + empty commitComposition must NOT pollute slash boundary; /plan passes through and exits on Space
+    let slashClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(slashClient)
+    ctrl.commitComposition(slashClient)
+    let hSlash = ctrl.handle(makeKeyDown("/", keyCode: kVK_ANSI_Slash), client: slashClient)
+    if !hSlash { slashClient.buffer += "/" }
+    let hP = ctrl.handle(makeKeyDown("p", keyCode: kVK_ANSI_P), client: slashClient)
+    if !hP { slashClient.buffer += "p" }
+    let hSpace = ctrl.handle(makeKeyDown(" ", keyCode: kVK_Space), client: slashClient)
+    if !hSpace { slashClient.buffer += " " }
+    let hAfterSpace = ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: slashClient)
+    expect(!hSlash && !hP && !hSpace && hAfterSpace,
+           "SquirrelInputController: /p<Space> passes through then returns to Chinese on 'n'")
+    ctrl.deactivateServer(slashClient)
+
+    // After committing Chinese text '男', typing '/' is handled by librime (not slash passthrough)
+    let midWordClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(midWordClient)
+    midWordClient.buffer = "男"
+    let hMidSlash = ctrl.handle(makeKeyDown("/", keyCode: kVK_ANSI_Slash), client: midWordClient)
+    let hAfterMid = ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: midWordClient)
+    expect(hMidSlash && hAfterMid,
+           "SquirrelInputController: mid-word 男/ stays in Chinese mode")
+    ctrl.deactivateServer(midWordClient)
+
+    // Deactivating while slash mode is active cleanly resets slashTracker
+    let resetClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(resetClient)
+    _ = ctrl.handle(makeKeyDown("/", keyCode: kVK_ANSI_Slash), client: resetClient)
+    ctrl.deactivateServer(resetClient)
+    ctrl.activateServer(resetClient)
+    let hAfterDeactReset = ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: resetClient)
+    expect(hAfterDeactReset,
+           "SquirrelInputController: deactivateServer resets active slash state")
+    ctrl.deactivateServer(resetClient)
+
+    // Dead-session activateServer (e.g. immediately after --reload) still updates currentApp & isDirectAsciiClient
+    let deadSessionClient = RecordingClient(bundleID: "com.apple.Spotlight")
+    let prevSid = (Mirror(reflecting: ctrl).children.first { $0.label == "session" }?.value as? RimeSessionId) ?? 0
+    if prevSid != 0 {
+      _ = rimeAPI.destroy_session(prevSid)
+    }
+    ctrl.activateServer(deadSessionClient)
+    let deadCurrentApp = (Mirror(reflecting: ctrl).children.first { $0.label == "currentApp" }?.value as? String) ?? ""
+    let deadIsDirect = (Mirror(reflecting: ctrl).children.first { $0.label == "isDirectAsciiClient" }?.value as? Bool) ?? false
+    let deadHandled = ctrl.handle(makeKeyDown("a", keyCode: kVK_ANSI_A), client: deadSessionClient)
+    expect(deadCurrentApp == "com.apple.Spotlight" && deadIsDirect && !deadHandled,
+           "SquirrelInputController: dead-session activateServer updates currentApp and isDirectAsciiClient before first keystroke")
+    ctrl.deactivateServer(deadSessionClient)
+
+    // P1-2 end-to-end controller test: async post-commit caret probe enables mouse-Send & menu-Cmd+A '/' trigger
+    let sendClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(sendClient)
+    _ = ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: sendClient)
+    _ = ctrl.handle(makeKeyDown("i", keyCode: kVK_ANSI_I), client: sendClient)
+    expect(sendClient.selectedRangeQueries == 0,
+           "SquirrelInputController[P1-2]: normal preedit keys still perform 0 caret queries")
+    _ = ctrl.handle(makeKeyDown(" ", keyCode: kVK_Space), client: sendClient)
+    // Drain main queue so async post-commit caret trust probe observes buffer length > 0
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    sendClient.buffer = "" // Simulate clicking mouse Send button (IMK sees no key event)
+    let hSlashAfterMouseSend = ctrl.handle(makeKeyDown("/", keyCode: kVK_ANSI_Slash), client: sendClient)
+    expect(!hSlashAfterMouseSend,
+           "SquirrelInputController[P1-2]: '/' triggers after mouse Send clears native box")
+    ctrl.deactivateServer(sendClient)
+
+    // Menu-consumed Cmd+A (selectedRange = (0, 4)) -> direct '/' triggers without prior commit
+    let menuSelectClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(menuSelectClient)
+    menuSelectClient.buffer = "你好世界"
+    menuSelectClient.selectedRangeOverride = NSRange(location: 0, length: 4)
+    let hSlashOnSelAll = ctrl.handle(makeKeyDown("/", keyCode: kVK_ANSI_Slash), client: menuSelectClient)
+    expect(!hSlashOnSelAll,
+           "SquirrelInputController[P1-2]: direct '/' with selectedRange(0,4) triggers even if menu ate Cmd+A")
+    ctrl.deactivateServer(menuSelectClient)
+
+    // P2-7 end-to-end delegate.handleInputSourceChanged -> asciiPassthroughPolicy & chineseAppSwitcher chain
+    do {
+      delegate.asciiPassthroughPolicy = AsciiPassthroughPolicy()
+      delegate.asciiPassthroughPolicy.config = AsciiPassthroughConfig(
+        enabled: true, apps: ["com.apple.Spotlight"]
+      )
+      // Simulate manual ABC -> Squirrel switch on delegate: Spotlight within 0.3s stays Chinese (override)
+      let tBase = CACurrentMediaTime()
+      delegate.handleInputSourceChanged(isSquirrel: false, now: tBase - 1.0)
+      delegate.handleInputSourceChanged(isSquirrel: true, now: tBase)
+      let manualSpotlight = delegate.asciiPassthroughPolicy.clientActivated("com.apple.Spotlight", now: tBase + 0.05)
+      expect(!manualSpotlight,
+             "Delegate[P2-7]: handleInputSourceChanged manual switch sets 0.3s Spotlight override")
+      // Switching to another app and reopening after 0.3s restores Spotlight passthrough
+      _ = delegate.asciiPassthroughPolicy.clientActivated("com.tencent.xinWeChat", now: tBase + 0.4)
+      let laterSpotlight = delegate.asciiPassthroughPolicy.clientActivated("com.apple.Spotlight", now: tBase + 0.5)
+      expect(laterSpotlight,
+             "Delegate[P2-7]: Spotlight passthrough restores cleanly after leaving and >0.3s elapsed")
+    }
+
+    delegate.loadSettings()
+  }
+
   print("SWIFT_UNIT_SUMMARY passed=\(passed) failed=\(failed)")
   exit(failed == 0 ? 0 : 1)
 }
@@ -1488,8 +2287,54 @@ int main(int argc, char **argv) {
   check_commit(sid, "foo@qq.com", "foo@qq.com", "base/email");
   check_commit(sid, "foo_bar", "foo_bar", "base/underscore-id");
   check_commit(sid, "_", "——", "base/underscore-punct");
-  check_commit(sid, "/tmp/test", "/tmp/test", "base/path-abs");
-  check_commit(sid, "~/Library/Rime", "~/Library/Rime", "base/path-home");
+
+  // Slash recognizer path removed (handled by Squirrel SlashCommandTracker):
+  // verify mid-word Chinese slash, date slash, direct '/', and '~/Library'
+  {
+    reset_session(sid);
+    char out[256] = {0}, buf[128] = {0};
+    type_and_space(sid, "nan", buf, sizeof(buf));
+    strcat(out, buf);
+    type_ascii_string(sid, "/", 0, buf, sizeof(buf));
+    strcat(out, buf);
+    type_and_space(sid, "nv", buf, sizeof(buf));
+    strcat(out, buf);
+    if (strcmp(out, "难/女") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/slash-nan-nv: got '%s'\n", out); }
+  }
+  {
+    reset_session(sid);
+    char out[256] = {0}, buf[128] = {0};
+    type_and_space(sid, "kai", buf, sizeof(buf));
+    strcat(out, buf);
+    type_ascii_string(sid, "/", 0, buf, sizeof(buf));
+    strcat(out, buf);
+    type_and_space(sid, "guan", buf, sizeof(buf));
+    strcat(out, buf);
+    if (strcmp(out, "开/关") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/slash-kai-guan: got '%s'\n", out); }
+  }
+  {
+    reset_session(sid);
+    char out[256] = {0};
+    type_ascii_string(sid, "2026/12/01", 0, out, sizeof(out));
+    RIME_STRUCT(RimeContext, ctx);
+    int pending = -1;
+    if (api->get_context(sid, &ctx)) { pending = ctx.composition.length; api->free_context(&ctx); }
+    if (pending == 0 && strcmp(out, "2026/12/01") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/slash-date: pending=%d got='%s'\n", pending, out); }
+  }
+  {
+    reset_session(sid);
+    char out[64] = {0};
+    type_ascii_string(sid, "/", 0, out, sizeof(out));
+    RIME_STRUCT(RimeContext, ctx);
+    int pending = -1;
+    if (api->get_context(sid, &ctx)) { pending = ctx.composition.length; api->free_context(&ctx); }
+    if (pending == 0 && strcmp(out, "/") == 0) g_pass++;
+    else { g_fail++; fprintf(stderr, "  [FAIL] base/slash-direct: pending=%d got='%s'\n", pending, out); }
+  }
+  check_commit_top1(sid, "~/Library", "~/Library", "base/slash-tilde-home");
 
   // Context punctuation: 我买了3,你呢 -> 我买了3，你呢 ; 3.14 ; 12:30
   {
