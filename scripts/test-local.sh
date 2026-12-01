@@ -552,6 +552,27 @@ auto_switch:
     - com.tencent.xinWeChat
 YAML
 
+  cat > "$test_rime_dir/build/test_policy_addr_caps.schema.yaml" <<'YAML'
+schema:
+  schema_id: test_policy_addr_caps
+  name: TestPolicyAddrCaps
+auto_switch:
+  enable: true
+  caps_toggle: false
+  launcher_apps:
+    - com.apple.Spotlight
+  ascii_apps:
+    - com.apple.Terminal
+  chinese_apps:
+    - com.google.Chrome
+    - com.tencent.xinWeChat
+  address_bar_apps:
+    - com.google.Chrome
+    - com.apple.Terminal
+    - com.apple.Spotlight
+    - "   "
+YAML
+
   cat > "$swift_test_src" <<'SWIFT'
 import AppKit
 import Carbon
@@ -765,6 +786,24 @@ func runAllTests() {
            conflictAuto.chineseApps == ["com.tencent.xinWeChat"] && conflictWarnings.count == 2,
            "AutoSwitchSettings: passthrough wins over chinese_apps on conflict, verifyBounce defaults false (\(conflictWarnings.count))")
     conflictCfg.close()
+
+    // AddressBarApps & caps_toggle config loading: defaults, explicit, conflict with passthrough, chinese_apps coexistence
+    expect(defAuto.capsToggle && defAuto.addressBarApps.isEmpty,
+           "AutoSwitchSettings: capsToggle defaults true and addressBarApps defaults empty")
+    expect(onAuto.capsToggle && onAuto.addressBarApps.isEmpty,
+           "AutoSwitchSettings: enabled config defaults capsToggle=true and addressBarApps=[]")
+    expect(offAuto.addressBarApps.isEmpty,
+           "AutoSwitchSettings: enable=false yields empty addressBarApps")
+    let addrCapsCfg = SquirrelConfig()
+    expect(addrCapsCfg.open(schemaID: "test_policy_addr_caps", baseConfig: nil), "Config: open test_policy_addr_caps")
+    var addrCapsWarnings = [String]()
+    let addrCapsAuto = AutoSwitchSettings.load(from: addrCapsCfg) { addrCapsWarnings.append($0) }
+    expect(addrCapsAuto.enabled && !addrCapsAuto.capsToggle &&
+           addrCapsAuto.addressBarApps == ["com.google.Chrome"] &&
+           addrCapsAuto.chineseApps == ["com.google.Chrome", "com.tencent.xinWeChat"] &&
+           addrCapsWarnings.count == 2,
+           "AutoSwitchSettings: explicit caps_toggle=false, passthrough wins over address_bar_apps with warnings, chinese_apps coexists (\(addrCapsWarnings.count))")
+    addrCapsCfg.close()
 
     base.close()
   }
@@ -2102,6 +2141,555 @@ func runAllTests() {
       let laterSpotlight = delegate.asciiPassthroughPolicy.clientActivated("com.apple.Spotlight", now: tBase + 0.5)
       expect(laterSpotlight,
              "Delegate[P2-7]: Spotlight passthrough restores cleanly after leaving and >0.3s elapsed")
+    }
+
+    // --- 11. AddressBarDetector, AddressBarPolicy, AsciiPassthroughPolicy.lastActivationWasManual, CapsToggler & End-to-End Integration ---
+    do {
+      // 11a. AddressBarDetector.isBrowserUI
+      expect(!AddressBarDetector.isBrowserUI(attributes: nil),
+             "AddressBarDetector: nil attributes is not browser UI")
+      expect(AddressBarDetector.isBrowserUI(attributes: []),
+             "AddressBarDetector: empty attributes is browser UI")
+      expect(AddressBarDetector.isBrowserUI(attributes: ["NSDictationHiliteMarkedText"]),
+             "AddressBarDetector: AppKit-appended 1 attribute without NSMarkedClauseSegment is browser UI")
+      expect(!AddressBarDetector.isBrowserUI(attributes: ["NSUnderline", "NSUnderlineColor", "NSMarkedClauseSegment", "NSBackgroundColor"]),
+             "AddressBarDetector: 4-item webpage attributes with NSMarkedClauseSegment is not browser UI")
+      expect(!AddressBarDetector.isBrowserUI(attributes: ["NSFont", "NSMarkedClauseSegmentAttributeName", "IMKTextPlaceholder"]),
+             "AddressBarDetector: Chrome 9-item webpage attributes with NSMarkedClauseSegmentAttributeName is not browser UI")
+
+      // 11b. AddressBarDetector coordinate conversion & isValidCaret
+      let convPrimary = AddressBarDetector.cocoaRectToCG(NSRect(x: 410, y: 1329, width: 1, height: 17), primaryScreenHeight: 1440)
+      expect(convPrimary == CGRect(x: 410, y: 94, width: 1, height: 17),
+             "AddressBarDetector: cocoaRectToCG converts primary screen rect accurately")
+      let convSecondary = AddressBarDetector.cocoaRectToCG(NSRect(x: -1190, y: 1059, width: 1, height: 17), primaryScreenHeight: 1440)
+      expect(convSecondary == CGRect(x: -1190, y: 364, width: 1, height: 17),
+             "AddressBarDetector: cocoaRectToCG converts secondary negative-X screen rect accurately")
+      expect(!AddressBarDetector.isValidCaret(.zero) && !AddressBarDetector.isValidCaret(.null) &&
+             !AddressBarDetector.isValidCaret(CGRect(x: 100, y: 50, width: 1, height: 0)),
+             "AddressBarDetector: rejects zero/null/zero-height caret rects")
+      expect(AddressBarDetector.isValidCaret(CGRect(x: 350, y: 94, width: 0, height: 17)),
+             "AddressBarDetector: accepts zero-width positive-height insertion caret")
+
+      // 11c. AddressBarDetector.isToolbarCaret geometry matrix
+      let screensCG = [CGRect(x: 0, y: 0, width: 2560, height: 1440), CGRect(x: -1600, y: 319, width: 1600, height: 900)]
+      let mainWin = WindowSnapshot(bounds: CGRect(x: 100, y: 80, width: 1100, height: 740))
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 410, y: 94, width: 1, height: 17), windows: [mainWin], screens: screensCG),
+             "AddressBarDetector: normal vertical-tabs address bar (22.5pt) is toolbar caret")
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 410, y: 132, width: 0, height: 17), windows: [mainWin], screens: screensCG),
+             "AddressBarDetector: normal horizontal-tabs zero-width address bar (60.5pt) is toolbar caret")
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: 410, y: 180, width: 1, height: 17), windows: [mainWin], screens: screensCG),
+             "AddressBarDetector: caret below 85pt in normal window is rejected")
+      let findBarWin = WindowSnapshot(bounds: CGRect(x: 553, y: 112, width: 403, height: 84))
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: 585, y: 138, width: 1, height: 15), windows: [findBarWin, mainWin], screens: screensCG),
+             "AddressBarDetector: Chrome Find bar (403x84) is rejected even though 65.5pt < 85pt")
+      let bookmarkBubble = WindowSnapshot(bounds: CGRect(x: 780, y: 130, width: 320, height: 240))
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: 840, y: 185, width: 1, height: 16), windows: [bookmarkBubble, mainWin], screens: screensCG),
+             "AddressBarDetector: Bookmark bubble (320x240) measures against parent browser window (>85pt) and is rejected")
+      let narrowDropdown = WindowSnapshot(bounds: CGRect(x: 407, y: 265, width: 355, height: 458))
+      let frontWin = WindowSnapshot(bounds: CGRect(x: 200, y: 280, width: 800, height: 470))
+      let backBigWin = WindowSnapshot(bounds: CGRect(x: 100, y: 80, width: 1300, height: 820))
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 466, y: 294, width: 1, height: 17), windows: [frontWin, backBigWin], screens: screensCG),
+             "AddressBarDetector: overlapping front Chrome window uses frontmost window (not larger back window)")
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 466, y: 294, width: 1, height: 17), windows: [narrowDropdown, frontWin, backBigWin], screens: screensCG),
+             "AddressBarDetector: Omnibox dropdown (355x458) on 800pt window preserves address bar detection")
+      let wideDropdown = WindowSnapshot(bounds: CGRect(x: 307, y: 65, width: 655, height: 458))
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 366, y: 94, width: 1, height: 17), windows: [wideDropdown, mainWin], screens: screensCG),
+             "AddressBarDetector: wide Omnibox dropdown (655x458) preserves address bar detection")
+      let fsTooltip = WindowSnapshot(bounds: CGRect(x: 1125, y: 45, width: 310, height: 50), layer: 999)
+      let fsToolbar = WindowSnapshot(bounds: CGRect(x: 0, y: 0, width: 2560, height: 81))
+      let fsContainer = WindowSnapshot(bounds: CGRect(x: 0, y: 0, width: 2560, height: 153))
+      let fsContent = WindowSnapshot(bounds: CGRect(x: 0, y: 81, width: 2560, height: 1359))
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 158, y: 14, width: 1, height: 17), windows: [fsTooltip, fsToolbar, fsContainer, fsContent], screens: screensCG),
+             "AddressBarDetector: fullscreen address bar inside (0,0,2560,81) overlay toolbar is detected")
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: 158, y: 95, width: 1, height: 17), windows: [fsContainer, fsContent], screens: screensCG),
+             "AddressBarDetector: fullscreen address bar shifted down by menu bar (103.5pt < 130pt) is detected")
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: 158, y: 135, width: 1, height: 17), windows: [fsContainer, fsContent], screens: screensCG),
+             "AddressBarDetector: fullscreen caret below 130pt is rejected")
+      let fsFindBar = WindowSnapshot(bounds: CGRect(x: 1913, y: 32, width: 403, height: 84))
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: 1945, y: 58, width: 1, height: 15), windows: [fsTooltip, fsFindBar, fsToolbar, fsContainer, fsContent], screens: screensCG),
+             "AddressBarDetector: fullscreen Find bar (403x84) is rejected")
+      let maximizedNormal = WindowSnapshot(bounds: CGRect(x: 0, y: 25, width: 2560, height: 1415))
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: 200, y: 120, width: 1, height: 17), windows: [maximizedNormal], screens: screensCG),
+             "AddressBarDetector: maximized non-fullscreen window below menu bar keeps 85pt limit (not 130pt)")
+      let secWin = WindowSnapshot(bounds: CGRect(x: -1500, y: 350, width: 1200, height: 700))
+      let secFind = WindowSnapshot(bounds: CGRect(x: -947, y: 382, width: 403, height: 84))
+      expect(AddressBarDetector.isToolbarCaret(caret: CGRect(x: -1190, y: 364, width: 1, height: 17), windows: [secWin, mainWin], screens: screensCG),
+             "AddressBarDetector: secondary display negative-X address bar is detected")
+      expect(!AddressBarDetector.isToolbarCaret(caret: CGRect(x: -915, y: 408, width: 1, height: 15), windows: [secFind, secWin, mainWin], screens: screensCG),
+             "AddressBarDetector: secondary display negative-X Find bar is rejected")
+      expect(!AddressBarDetector.isToolbarCaret(caret: .zero, windows: [mainWin], screens: screensCG) &&
+             !AddressBarDetector.isToolbarCaret(caret: CGRect(x: 410, y: 94, width: 1, height: 17), windows: [], screens: screensCG) &&
+             !AddressBarDetector.isToolbarCaret(caret: CGRect(x: 410, y: 94, width: 1, height: 17), windows: [WindowSnapshot(bounds: mainWin.bounds, layer: 0, alpha: 0)], screens: screensCG) &&
+             !AddressBarDetector.isToolbarCaret(caret: CGRect(x: 410, y: 94, width: 1, height: 17), windows: [WindowSnapshot(bounds: mainWin.bounds, layer: 3, alpha: 1)], screens: screensCG),
+             "AddressBarDetector: empty rect, no windows, zero-alpha, and non-layer-0 windows return false")
+
+      // 11d. AsciiPassthroughPolicy.lastActivationWasManual (manual vs programmatic coexistence)
+      var manualPol = AsciiPassthroughPolicy()
+      manualPol.config = AsciiPassthroughConfig(enabled: true, apps: ["com.apple.Spotlight"])
+      manualPol.noteInputSource(isSquirrel: false, now: 0)
+      _ = manualPol.clientActivated("com.google.Chrome", programmaticSwitch: true, now: 5)
+      expect(!manualPol.lastActivationWasManual,
+             "AsciiPassthroughPolicy: programmatic activate-first self-heal is NOT manual for address_bar_apps")
+      manualPol.noteInputSource(isSquirrel: false, now: 6)
+      _ = manualPol.clientActivated("com.google.Chrome", programmaticSwitch: false, now: 7)
+      expect(manualPol.lastActivationWasManual,
+             "AsciiPassthroughPolicy: user activate-first switch IS manual for address_bar_apps")
+      manualPol.noteInputSource(isSquirrel: false, now: 8)
+      manualPol.noteInputSource(isSquirrel: true, userInitiated: true, now: 9)
+      _ = manualPol.clientActivated("com.google.Chrome", programmaticSwitch: false, now: 9.1)
+      expect(manualPol.lastActivationWasManual,
+             "AsciiPassthroughPolicy: note-first within 0.3s switchWindow IS manual")
+      _ = manualPol.clientActivated("com.google.Chrome", programmaticSwitch: false, now: 10.0)
+      expect(!manualPol.lastActivationWasManual,
+             "AsciiPassthroughPolicy: activation after 0.3s switchWindow is NOT manual")
+
+      // 11e. AddressBarPolicy state machine
+      var abPol = AddressBarPolicy()
+      abPol.enabled = true
+      abPol.apps = ["com.google.Chrome"]
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: false, now: 10.0)
+      expect(abPol.resolve(isAddressBar: true), "AddressBarPolicy: fresh address bar activation yields passthrough")
+      // Webpage manual switch override must not leak into address bar
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: true, now: 11.0)
+      expect(!abPol.resolve(isAddressBar: false), "AddressBarPolicy: webpage returns false and clears override")
+      abPol.clientDeactivated(now: 11.1)
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: false, now: 11.2)
+      expect(abPol.resolve(isAddressBar: true), "AddressBarPolicy: webpage override did not leak into address bar")
+      // Manual override in address bar: 0.4s deactivate preserves, 0.6s clears, duplicate activate preserves, tentative indeterminate preserves
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: true, now: 20.0)
+      expect(!abPol.resolve(outcome: .indeterminate, isFinal: false), "AddressBarPolicy: tentative indeterminate returns false")
+      expect(abPol.overridden, "AddressBarPolicy: tentative indeterminate preserves manual override")
+      expect(!abPol.resolve(isAddressBar: true), "AddressBarPolicy: manual override keeps address bar Chinese")
+      // Duplicate clientActivated after 2s WITHOUT deactivate must NOT clear override
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: false, now: 22.0)
+      expect(!abPol.resolve(isAddressBar: true), "AddressBarPolicy: duplicate activation without deactivate retains override")
+      // Double clientDeactivated is idempotent (second call at 22.4 must not refresh 22.1 timestamp)
+      abPol.clientDeactivated(now: 22.1)
+      abPol.clientDeactivated(now: 22.4)
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: false, now: 22.5)
+      expect(!abPol.resolve(isAddressBar: true), "AddressBarPolicy: 0.4s after deactivate retains override")
+      abPol.clientDeactivated(now: 23.0)
+      abPol.clientDeactivated(now: 23.5) // idempotent, original timestamp remains 23.0
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: false, now: 23.65)
+      expect(abPol.resolve(isAddressBar: true), "AddressBarPolicy: >0.5s from first deactivate clears override (double deactivate idempotent)")
+      // App switch clears override
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: true, now: 30.0)
+      abPol.appActivated("com.apple.Notes")
+      abPol.clientActivated(bundleID: "com.google.Chrome", manualSwitch: false, now: 30.1)
+      expect(abPol.resolve(isAddressBar: true), "AddressBarPolicy: switching app clears override")
+
+      // 11f. CapsToggler unit matrix across Spotlight, Terminal, and Chrome Address Bar
+      func makeToggler() -> (FakeSelector, FakeClock, CapsToggler, () -> [String]) {
+        let sel = FakeSelector()
+        let clk = FakeClock()
+        var logs = [String]()
+        let tog = CapsToggler(selector: sel, schedule: clk.add, now: { clk.now }, log: { logs.append($0) })
+        tog.enabled = true
+        return (sel, clk, tog, { logs })
+      }
+      for testApp in ["com.apple.Spotlight", "com.apple.Terminal", "com.google.Chrome"] {
+        let (ts, tc, tog, tlogs) = makeToggler()
+        // 1st Caps Lock (deactivate before ABC notice) -> triggers after 50ms -> selects Squirrel -> client activates -> succeeds
+        ts.cur = hansID
+        tog.notePassthrough(bundleID: testApp, active: true, now: 10.0)
+        tog.noteDeactivated(now: 10.05)
+        ts.cur = abcID
+        tog.inputSourceChangedAway(now: 10.06, isChineseAppSwitching: false)
+        // Duplicate ABC notification during 50ms window must NOT cancel
+        tog.inputSourceChangedAway(now: 10.07, isChineseAppSwitching: false)
+        expect(ts.calls.isEmpty && tog.isActiveOrPending,
+               "CapsToggler[\(testApp)]: waits 50ms teardown delay and ignores duplicate ABC notice")
+        tc.tick() // fires 50ms selectDelay -> selects Squirrel
+        expect(ts.calls == [hansID], "CapsToggler[\(testApp)]: selects Squirrel after delay")
+        tog.noteClientActivated()
+        // Override is active now (controller reports active: false) -> 2nd Caps Lock stays ABC!
+        tog.notePassthrough(bundleID: testApp, active: false, now: 10.12)
+        tc.tick() // stale retry timer is no-op
+        ts.cur = abcID
+        tog.inputSourceChangedAway(now: 11.0, isChineseAppSwitching: false)
+        tc.tick()
+        expect(ts.calls == [hansID] && !tog.isActiveOrPending && tlogs().isEmpty,
+               "CapsToggler[\(testApp)]: 2nd Caps Lock after override stays in ABC")
+        // 3rd Caps Lock (ABC -> Squirrel manual) keeps active=false, leaving & re-entering restores active=true
+        tog.appActivated("com.apple.Notes")
+        tog.notePassthrough(bundleID: testApp, active: true, now: 12.0)
+        // Deactivate AFTER ABC notice also triggers
+        ts.cur = abcID
+        tog.inputSourceChangedAway(now: 12.1, isChineseAppSwitching: false)
+        tog.noteDeactivated(now: 12.11) // must NOT cancel scheduled toggle
+        tc.tick()
+        expect(ts.calls == [hansID, hansID],
+               "CapsToggler[\(testApp)]: deactivate after ABC notice still triggers cleanly")
+        tog.noteClientActivated()
+      }
+
+      // CapsToggler negative guards
+      do {
+        // Deactivated > 0.3s
+        var (ts, tc, tog, _) = makeToggler()
+        tog.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        tog.noteDeactivated(now: 10.0)
+        ts.cur = abcID
+        tog.inputSourceChangedAway(now: 10.35, isChineseAppSwitching: false)
+        tc.tick()
+        expect(ts.calls.isEmpty, "CapsToggler: does not trigger when deactivated > 0.3s ago")
+
+        // Secure input, non-asciiID target, disabled, chineseAppSwitcher.isSwitching
+        (ts, tc, tog, _) = makeToggler()
+        tog.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        ts.cur = abcID; ts.isSecureInputEnabled = true
+        tog.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tc.tick()
+        expect(ts.calls.isEmpty, "CapsToggler: skips during secure input")
+
+        ts.isSecureInputEnabled = false; ts.cur = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+        tog.inputSourceChangedAway(now: 10.06, isChineseAppSwitching: false)
+        tc.tick()
+        expect(ts.calls.isEmpty, "CapsToggler: skips when target is not asciiID")
+
+        ts.cur = abcID; tog.enabled = false
+        tog.inputSourceChangedAway(now: 10.07, isChineseAppSwitching: false)
+        tc.tick()
+        expect(ts.calls.isEmpty, "CapsToggler: skips when caps_toggle / auto_switch disabled")
+
+        tog.enabled = true
+        tog.inputSourceChangedAway(now: 10.08, isChineseAppSwitching: true)
+        tc.tick()
+        expect(ts.calls.isEmpty, "CapsToggler: skips while chineseAppSwitcher is switching")
+
+        // User switches to a third layout during 50ms selectDelay -> cancels!
+        (ts, tc, tog, _) = makeToggler()
+        tog.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        ts.cur = abcID
+        tog.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        ts.cur = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+        tog.inputSourceChangedAway(now: 10.07, isChineseAppSwitching: false)
+        tc.tick()
+        expect(ts.calls.isEmpty && !tog.isActiveOrPending,
+               "CapsToggler: cancels scheduled toggle if user switches to non-ASCII source during 50ms window")
+
+        // 80ms retry bounce succeeds & ignores bounce notifications/activations
+        (ts, tc, tog, _) = makeToggler()
+        tog.notePassthrough(bundleID: "com.google.Chrome", active: true, now: 10.0)
+        ts.cur = abcID
+        tog.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tc.tick() // 50ms -> selects Squirrel (1st try)
+        expect(ts.calls == [hansID], "CapsToggler: 1st try selects Squirrel")
+        tc.tick() // 80ms -> no activate -> bounces ABC
+        expect(ts.calls == [hansID, abcID], "CapsToggler: 80ms no activate bounces to ABC")
+        // Stale activate & ABC notification during bounce must be ignored
+        tog.noteClientActivated()
+        tog.inputSourceChangedAway(now: 10.14, isChineseAppSwitching: false)
+        tc.tick() // 50ms -> 2nd try selects Squirrel
+        expect(ts.calls == [hansID, abcID, hansID], "CapsToggler: retry selects Squirrel after bounce")
+        tog.noteClientActivated()
+        tc.tick() // 250ms verify is now no-op
+        expect(ts.calls == [hansID, abcID, hansID] && !tog.isActiveOrPending,
+               "CapsToggler: retry activation succeeds cleanly with no revert")
+
+        // 250ms after retry still no activation -> reverts to ABC and logs once (no loop)
+        let (ts2, tc2, tog2, tlogs2) = makeToggler()
+        tog2.notePassthrough(bundleID: "com.apple.Spotlight", active: true, now: 10.0)
+        ts2.cur = abcID
+        tog2.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tc2.tick() // 50ms -> Squirrel
+        tc2.tick() // 80ms -> ABC bounce
+        tc2.tick() // 50ms -> Squirrel retry
+        tc2.tick() // 250ms -> revert to ABC!
+        expect(ts2.calls == [hansID, abcID, hansID, abcID] && tlogs2().count == 1 && !tog2.isActiveOrPending,
+               "CapsToggler: reverts to ABC and logs notice if no activation within 250ms after retry")
+        // Revert notification does not re-trigger
+        tog2.inputSourceChangedAway(now: 10.5, isChineseAppSwitching: false)
+        tc2.tick()
+        expect(ts2.calls == [hansID, abcID, hansID, abcID],
+               "CapsToggler: revert to ABC does not re-trigger loop")
+
+        // Switching app or user switching away during verify cancels without reverting
+        let (ts3, tc3, tog3, tlogs3) = makeToggler()
+        tog3.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        ts3.cur = abcID
+        tog3.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tc3.tick() // 50ms -> Squirrel
+        tog3.appActivated("com.apple.Notes")
+        tc3.tick(); tc3.tick()
+        expect(ts3.calls == [hansID] && tlogs3().isEmpty,
+               "CapsToggler: switching app cancels pending verify without reverting")
+
+        let (ts4, tc4, tog4, tlogs4) = makeToggler()
+        tog4.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        ts4.cur = abcID
+        tog4.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tc4.tick() // 50ms -> Squirrel
+        ts4.cur = abcID
+        tog4.inputSourceChangedAway(now: 10.08, isChineseAppSwitching: false)
+        tc4.tick(); tc4.tick()
+        expect(ts4.calls == [hansID] && tlogs4().isEmpty,
+               "CapsToggler: user switching away during verify cancels cleanly")
+
+        // Out-of-order deactivate from older controller ignored; reload/cancel kills pending callbacks
+        let (ts5, tc5, tog5, _) = makeToggler()
+        let ownerA = ObjectIdentifier(NSObject())
+        let ownerB = ObjectIdentifier(NSObject())
+        tog5.notePassthrough(bundleID: "com.apple.Spotlight", active: true, owner: ownerA, now: 10.0)
+        tog5.notePassthrough(bundleID: "com.apple.Notes", active: false, owner: ownerB, now: 10.05)
+        tog5.noteDeactivated(owner: ownerA, now: 10.06)
+        ts5.cur = abcID
+        tog5.inputSourceChangedAway(now: 10.07, isChineseAppSwitching: false)
+        tc5.tick()
+        expect(ts5.calls.isEmpty,
+               "CapsToggler: Spotlight close -> Notes activate (active:false) + late Spotlight deactivate does not trigger in Notes")
+
+        let (ts6, tc6, tog6, _) = makeToggler()
+        tog6.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        ts6.cur = abcID
+        tog6.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tog6.cancel() // simulates reload / terminate
+        tc6.tick()
+        expect(ts6.calls.isEmpty, "CapsToggler: cancel() invalidates queued callbacks")
+
+        // Rapid manual switch back to Squirrel during 50ms .scheduled window cancels pending toggle
+        let (ts7, tc7, tog7, _) = makeToggler()
+        tog7.notePassthrough(bundleID: "com.apple.Terminal", active: true, now: 10.0)
+        ts7.cur = abcID
+        tog7.inputSourceChangedAway(now: 10.05, isChineseAppSwitching: false)
+        tog7.noteClientActivated()
+        ts7.cur = abcID
+        tc7.tick()
+        expect(ts7.calls.isEmpty && !tog7.isActiveOrPending,
+               "CapsToggler: noteClientActivated() during 50ms .scheduled window cancels stale toggle")
+      }
+
+      // 11g. Real SquirrelApplicationDelegate + SquirrelInputController + Mock Client end-to-end integration
+      final class ChromeMockClient: NSObject, IMKTextInput {
+        let bundleID: String
+        var validAttrs: [Any]? = ["NSDictationHiliteMarkedText"]
+        var caretCocoa = NSRect(x: 410, y: 1329, width: 1, height: 17)
+        var validAttrsQueries = 0
+        var caretQueries = 0
+        var insertedTexts: [String] = []
+        init(bundleID: String) { self.bundleID = bundleID }
+        func insertText(_ string: Any!, replacementRange: NSRange) {
+          if let s = string as? String { insertedTexts.append(s) }
+          else if let a = string as? NSAttributedString { insertedTexts.append(a.string) }
+        }
+        func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {}
+        func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+        func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+        func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
+        func length() -> Int { 0 }
+        func characterIndex(for point: NSPoint, tracking mappingMode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
+        func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
+          caretQueries += 1
+          lineRect?.pointee = caretCocoa
+          return [:]
+        }
+        func validAttributesForMarkedText() -> [Any]! {
+          validAttrsQueries += 1
+          return validAttrs
+        }
+        func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String!) {}
+        func selectMode(_ modeIdentifier: String!) {}
+        func supportsUnicode() -> Bool { true }
+        func bundleIdentifier() -> String! { bundleID }
+        func windowLevel() -> CGWindowLevel { 0 }
+        func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+        func uniqueClientIdentifierString() -> String! { bundleID }
+        func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { "" }
+        func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer!) -> NSRect { .zero }
+      }
+
+      let savedToggler = delegate.capsToggler
+      let mockSel = FakeSelector()
+      let mockClk = FakeClock()
+      let mockToggler = CapsToggler(selector: mockSel, schedule: mockClk.add, now: { mockClk.now }, log: { _ in })
+      mockToggler.enabled = true
+      delegate.capsToggler = mockToggler
+      delegate.launcherApps = ["com.apple.Spotlight"]
+      delegate.asciiPassthroughPolicy = AsciiPassthroughPolicy()
+      delegate.asciiPassthroughPolicy.config = AsciiPassthroughConfig(
+        enabled: true, apps: ["com.apple.Spotlight", "com.apple.Terminal"]
+      )
+      delegate.asciiPassthroughPolicy.noteInputSource(isSquirrel: true, userInitiated: false, now: 0)
+      delegate.addressBarPolicy = AddressBarPolicy()
+      delegate.addressBarPolicy.enabled = true
+      delegate.addressBarPolicy.apps = ["com.google.Chrome"]
+
+      let e2eCtrl = SquirrelInputController(server: nil, delegate: nil, client: nil)!
+      let chromeWin = WindowSnapshot(bounds: CGRect(x: 100, y: 80, width: 1100, height: 740))
+      let chromeFindWin = WindowSnapshot(bounds: CGRect(x: 553, y: 112, width: 403, height: 84))
+      var mockWindows = [chromeWin]
+      var mockWindowQueries = 0
+      var mockFrontApp: (bundleID: String?, pid: pid_t) = ("com.google.Chrome", 4242)
+      e2eCtrl.addressBarProbeDelay = 0.015
+      e2eCtrl.frontmostAppProvider = { mockFrontApp }
+      e2eCtrl.windowListProvider = { _ in
+        mockWindowQueries += 1
+        return mockWindows
+      }
+      e2eCtrl.screenGeometryProvider = { (1440, [CGRect(x: 0, y: 0, width: 2560, height: 1440)]) }
+
+      // (1) Chrome Address Bar: first key returns false (English), <= 2 probes, 0 probes on subsequent keys
+      let addrClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      e2eCtrl.activateServer(addrClient)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.03)) // 15ms async probe runs (probe #1)
+      let hAddrG = e2eCtrl.handle(makeKeyDown("g", keyCode: kVK_ANSI_G), client: addrClient) // probe #2 (first key)
+      let hAddrI = e2eCtrl.handle(makeKeyDown("i", keyCode: kVK_ANSI_I), client: addrClient) // 0 probes
+      let hAddrT = e2eCtrl.handle(makeKeyDown("t", keyCode: kVK_ANSI_T), client: addrClient) // 0 probes
+      expect(!hAddrG && !hAddrI && !hAddrT && e2eCtrl.addressBarProbeCount == 2 && addrClient.validAttrsQueries == 2,
+             "E2E[Chrome AddressBar]: passes through English with <= 2 probes and 0 IPC on subsequent keys (\(e2eCtrl.addressBarProbeCount))")
+
+      // (2) Full single-Caps-Lock chain in Chrome Address Bar: ABC -> CapsToggler -> Squirrel -> Chinese!
+      mockSel.cur = abcID
+      delegate.handleInputSourceChanged(isSquirrel: false, now: CACurrentMediaTime())
+      expect(mockToggler.isActiveOrPending, "E2E[Chrome AddressBar]: CapsToggler arms on single Caps Lock")
+      mockClk.tick() // 50ms selectDelay -> selects Squirrel
+      expect(mockSel.calls == [hansID], "E2E[Chrome AddressBar]: CapsToggler selects Squirrel")
+      delegate.handleInputSourceChanged(isSquirrel: true, now: CACurrentMediaTime())
+      e2eCtrl.activateServer(addrClient)
+      let hAddrZh = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: addrClient)
+      expect(hAddrZh && !mockToggler.isActiveOrPending,
+             "E2E[Chrome AddressBar]: single Caps Lock switches address bar to Chinese (handled=true)")
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: addrClient)
+      e2eCtrl.deactivateServer(addrClient)
+
+      // Advance past the 0.3s manual-switch window before subsequent independent scenarios
+      let tSettled = CACurrentMediaTime()
+      delegate.handleInputSourceChanged(isSquirrel: false, now: tSettled - 2.0)
+      delegate.handleInputSourceChanged(isSquirrel: true, now: tSettled - 1.0)
+
+      // (3) Chrome Webpage: first key returns true (Chinese), 0 window-list IPC (stopped at NSMarkedClauseSegment)
+      mockWindowQueries = 0
+      let webClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      webClient.validAttrs = ["NSFont", "NSMarkedClauseSegmentAttributeName"]
+      e2eCtrl.activateServer(webClient)
+      let hWebN = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: webClient)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.03)) // async probe skipped because first key already probed!
+      expect(hWebN && e2eCtrl.addressBarProbeCount == 1 && mockWindowQueries == 0,
+             "E2E[Chrome Webpage]: first key handled as Chinese, skips window-list IPC and skips redundant async probe")
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: webClient)
+      e2eCtrl.deactivateServer(webClient)
+
+      // (3b) Frontmost app mismatch fails safe to Chinese (not passthrough)
+      mockFrontApp = ("com.apple.Notes", 9999)
+      let mismatchClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      e2eCtrl.activateServer(mismatchClient)
+      let hMismatch = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: mismatchClient)
+      expect(hMismatch, "E2E[Chrome Mismatch]: frontmost app mismatch fails safe to Chinese")
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: mismatchClient)
+      e2eCtrl.deactivateServer(mismatchClient)
+      mockFrontApp = ("com.google.Chrome", 4242)
+
+      // (4) Cmd+F directly from Address Bar (same BridgedContentView, no activateServer) -> Find bar gets Chinese, Cmd+L returns English!
+      let sharedUIClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      e2eCtrl.activateServer(sharedUIClient)
+      let hBeforeCmdF = e2eCtrl.handle(makeKeyDown("g", keyCode: kVK_ANSI_G), client: sharedUIClient)
+      let hCmdF = e2eCtrl.handle(makeKeyDown("f", keyCode: kVK_ANSI_F, modifiers: .command), client: sharedUIClient)
+      // Chrome opens Find bar without firing activateServer
+      mockWindows = [chromeFindWin, chromeWin]
+      sharedUIClient.caretCocoa = NSRect(x: 585, y: 1287, width: 1, height: 15)
+      let hInFindBar = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: sharedUIClient)
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: sharedUIClient)
+      let hCmdL = e2eCtrl.handle(makeKeyDown("l", keyCode: kVK_ANSI_L, modifiers: .command), client: sharedUIClient)
+      mockWindows = [chromeWin]
+      sharedUIClient.caretCocoa = NSRect(x: 410, y: 1329, width: 1, height: 17)
+      let hBackAddr = e2eCtrl.handle(makeKeyDown("g", keyCode: kVK_ANSI_G), client: sharedUIClient)
+      expect(!hBeforeCmdF && !hCmdF && hInFindBar && !hCmdL && !hBackAddr,
+             "E2E[Chrome Cmd+F/Cmd+L]: Find bar from address bar gets Chinese and Cmd+L returns English without activateServer")
+      e2eCtrl.deactivateServer(sharedUIClient)
+
+      // (4b) Menu-eaten Cmd+F / Cmd+L (performKeyEquivalent eats keyDown; IMK only sees Command flagsChanged!)
+      let menuShortcutClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      e2eCtrl.activateServer(menuShortcutClient)
+      let hMenuBefore = e2eCtrl.handle(makeKeyDown("g", keyCode: kVK_ANSI_G), client: menuShortcutClient)
+      let cmdDownEv = NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: .command, timestamp: 0,
+        windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: UInt16(kVK_Command)
+      )!
+      let cmdUpEv = NSEvent.keyEvent(
+        with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: UInt16(kVK_Command)
+      )!
+      _ = e2eCtrl.handle(cmdDownEv, client: menuShortcutClient)
+      _ = e2eCtrl.handle(cmdUpEv, client: menuShortcutClient)
+      // Chrome menu ate Cmd+F and opened Find bar without activateServer or keyDown
+      mockWindows = [chromeFindWin, chromeWin]
+      menuShortcutClient.caretCocoa = NSRect(x: 585, y: 1287, width: 1, height: 15)
+      let hMenuFind = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: menuShortcutClient)
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: menuShortcutClient)
+      _ = e2eCtrl.handle(cmdDownEv, client: menuShortcutClient)
+      _ = e2eCtrl.handle(cmdUpEv, client: menuShortcutClient)
+      // Chrome menu ate Cmd+L and returned to Address Bar
+      mockWindows = [chromeWin]
+      menuShortcutClient.caretCocoa = NSRect(x: 410, y: 1329, width: 1, height: 17)
+      let hMenuBack = e2eCtrl.handle(makeKeyDown("g", keyCode: kVK_ANSI_G), client: menuShortcutClient)
+      expect(!hMenuBefore && hMenuFind && !hMenuBack,
+             "E2E[Chrome Menu-Eaten Cmd+F/Cmd+L]: Command flagsChanged re-arms probing so Find bar gets Chinese and Cmd+L returns English")
+      e2eCtrl.deactivateServer(menuShortcutClient)
+
+      // (4c) Tapping Command mid-composition in Chrome webpage does NOT trigger synchronous re-probe
+      let midCompClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      midCompClient.validAttrs = ["NSFont", "NSMarkedClauseSegmentAttributeName"]
+      e2eCtrl.activateServer(midCompClient)
+      _ = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: midCompClient) // probe #1, preedit="n"
+      let probesBeforeCmd = e2eCtrl.addressBarProbeCount
+      _ = e2eCtrl.handle(cmdDownEv, client: midCompClient)
+      _ = e2eCtrl.handle(cmdUpEv, client: midCompClient)
+      _ = e2eCtrl.handle(makeKeyDown("i", keyCode: kVK_ANSI_I), client: midCompClient) // preedit="ni"
+      expect(e2eCtrl.addressBarProbeCount == probesBeforeCmd,
+             "E2E[Chrome Mid-Composition Cmd]: tapping Command during active preedit skips re-probe")
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: midCompClient)
+      e2eCtrl.deactivateServer(midCompClient)
+
+      // (5) First key with non-focus Command shortcut (Cmd+C) probes AND passes through
+      let cmdCClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      e2eCtrl.activateServer(cmdCClient)
+      let hCmdC = e2eCtrl.handle(makeKeyDown("c", keyCode: kVK_ANSI_C, modifiers: .command), client: cmdCClient)
+      expect(!hCmdC && e2eCtrl.addressBarProbeCount == 1,
+             "E2E[Chrome Cmd+C]: first-key Command shortcut probes once and passes through")
+      e2eCtrl.deactivateServer(cmdCClient)
+
+      // (6) Non-listed app (Notes) performs 0 address-bar probes; stale Chrome async probe cannot overwrite Notes activation!
+      let staleAddrClient = ChromeMockClient(bundleID: "com.google.Chrome")
+      let notesNoProbe = ChromeMockClient(bundleID: "com.apple.Notes")
+      e2eCtrl.activateServer(staleAddrClient) // schedules 15ms async probe for Chrome
+      e2eCtrl.activateServer(notesNoProbe)    // immediately switches to Notes before 15ms fires
+      RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+      let hNotesN = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: notesNoProbe)
+      expect(hNotesN && notesNoProbe.validAttrsQueries == 0 && e2eCtrl.addressBarProbeCount == 0,
+             "E2E[Stale Probe / Non-listed App]: stale Chrome async probe ignored; Notes runs 0 probes")
+      _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: notesNoProbe)
+      e2eCtrl.deactivateServer(notesNoProbe)
+
+      // (7) Full single-Caps-Lock chain in Spotlight and Terminal on real delegate + controller
+      for passthroughApp in ["com.apple.Spotlight", "com.apple.Terminal"] {
+        mockSel.calls.removeAll()
+        mockSel.cur = hansID
+        let tLoop = CACurrentMediaTime()
+        delegate.handleInputSourceChanged(isSquirrel: false, now: tLoop - 2.0)
+        delegate.handleInputSourceChanged(isSquirrel: true, now: tLoop - 1.0)
+        let ptClient = ChromeMockClient(bundleID: passthroughApp)
+        e2eCtrl.activateServer(ptClient)
+        let hEn = e2eCtrl.handle(makeKeyDown("a", keyCode: kVK_ANSI_A), client: ptClient)
+        mockSel.cur = abcID
+        delegate.handleInputSourceChanged(isSquirrel: false, now: CACurrentMediaTime())
+        mockClk.tick() // 50ms -> Squirrel
+        delegate.handleInputSourceChanged(isSquirrel: true, now: CACurrentMediaTime())
+        e2eCtrl.activateServer(ptClient)
+        let hZh = e2eCtrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: ptClient)
+        _ = e2eCtrl.handle(makeKeyDown("\u{1b}", keyCode: kVK_Escape), client: ptClient)
+        e2eCtrl.deactivateServer(ptClient)
+        expect(!hEn && mockSel.calls == [hansID] && hZh,
+               "E2E[\(passthroughApp)]: passthrough English -> single Caps Lock -> Chinese works end-to-end")
+      }
+
+      // (8) loadSettings() resets addressBarPolicy and cancels capsToggler
+      delegate.loadSettings()
+      expect(!delegate.addressBarPolicy.enabled && delegate.addressBarPolicy.apps.isEmpty &&
+             !delegate.capsToggler.enabled && !delegate.capsToggler.isActiveOrPending,
+             "Delegate: loadSettings() resets addressBarPolicy and capsToggler when absent from base config")
+      delegate.capsToggler = savedToggler
     }
 
     delegate.loadSettings()

@@ -39,9 +39,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   var statusItem: NSStatusItem?
   var slashCommandConfig = SlashCommandConfig()
   var asciiPassthroughPolicy = AsciiPassthroughPolicy()
+  var addressBarPolicy = AddressBarPolicy()
   var launcherApps: Set<String> = []
   private let tisSelector: TISInputSourceSelector
   let chineseAppSwitcher: ChineseAppSwitcher
+  var capsToggler: CapsToggler
   private var loadedSchemaID: String?
   private var hasSchemaStyleOverride = false
   private var isRimeRunning = false
@@ -54,6 +56,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     let selector = TISInputSourceSelector()
     self.tisSelector = selector
     self.chineseAppSwitcher = ChineseAppSwitcher(selector: selector)
+    self.capsToggler = CapsToggler(selector: selector)
     super.init()
   }
   var hasUpdateFeed: Bool {
@@ -113,6 +116,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     DispatchQueue.main.async { [weak self] in
       self?.tisSelector.warmUp(id: warmID)
     }
+    if !addressBarPolicy.apps.isEmpty {
+      DispatchQueue.global(qos: .utility).async {
+        AddressBarDetector.warmUpWindowList()
+      }
+    }
     print("Squirrel reporting!")
   }
 
@@ -124,6 +132,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func applicationWillTerminate(_ notification: Notification) {
     chineseAppSwitcher.cancel()
+    capsToggler.cancel()
     let workspaceCenter = NSWorkspace.shared.notificationCenter
     for observer in workspaceObservers {
       workspaceCenter.removeObserver(observer)
@@ -151,7 +160,18 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     let now = CACurrentMediaTime()
     let programmatic = chineseAppSwitcher.isProgrammaticSwitch(at: now)
     chineseAppSwitcher.squirrelClientActivated(bundleID)
-    return asciiPassthroughPolicy.clientActivated(bundleID, programmaticSwitch: programmatic, now: now)
+    capsToggler.noteClientActivated()
+    let passthrough = asciiPassthroughPolicy.clientActivated(
+      bundleID,
+      programmaticSwitch: programmatic,
+      now: now
+    )
+    addressBarPolicy.clientActivated(
+      bundleID: bundleID,
+      manualSwitch: asciiPassthroughPolicy.lastActivationWasManual,
+      now: now
+    )
+    return passthrough
   }
 
   func handleInputSourceChanged(isSquirrel: Bool, now: TimeInterval = CACurrentMediaTime()) {
@@ -163,6 +183,12 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
       userInitiated: !chineseAppSwitcher.isProgrammaticSwitch(at: now),
       now: now
     )
+    if !isSquirrel {
+      capsToggler.inputSourceChangedAway(
+        now: now,
+        isChineseAppSwitching: chineseAppSwitcher.isSwitching
+      )
+    }
     updateStatusItemVisibility(isSquirrel: isSquirrel)
     if !isSquirrel {
       finalizeStrandedComposition()
@@ -178,6 +204,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
       return
     }
     asciiPassthroughPolicy.noteAppActivated(bundleID)
+    addressBarPolicy.appActivated(bundleID)
+    capsToggler.appActivated(bundleID)
     chineseAppSwitcher.appActivated(bundleID)
   }
 
@@ -195,6 +223,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   func deploy() {
     print("Start maintenance...")
     chineseAppSwitcher.cancel()
+    capsToggler.cancel()
     panel?.hide()
     self.shutdownRime()
     self.startRime(fullCheck: true)
@@ -406,11 +435,18 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     slashCommandConfig = SlashCommandConfig()
     launcherApps = []
     asciiPassthroughPolicy.config = AsciiPassthroughConfig()
+    addressBarPolicy.enabled = false
+    addressBarPolicy.apps = []
+    addressBarPolicy.reset()
     chineseAppSwitcher.cancel()
     chineseAppSwitcher.apps = []
     chineseAppSwitcher.verifyBounce = false
     chineseAppSwitcher.chineseID = AutoSwitchSettings.defaultChineseID
     chineseAppSwitcher.asciiID = AutoSwitchSettings.defaultAsciiID
+    capsToggler.cancel()
+    capsToggler.enabled = false
+    capsToggler.chineseID = AutoSwitchSettings.defaultChineseID
+    capsToggler.asciiID = AutoSwitchSettings.defaultAsciiID
     config = SquirrelConfig()
     guard let config = config, config.openBaseConfig() else {
       refreshStatusItem()
@@ -427,10 +463,15 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
       enabled: autoSwitch.enabled,
       apps: autoSwitch.passthroughApps
     )
+    addressBarPolicy.enabled = autoSwitch.enabled
+    addressBarPolicy.apps = autoSwitch.addressBarApps
     chineseAppSwitcher.apps = autoSwitch.chineseApps
     chineseAppSwitcher.verifyBounce = autoSwitch.verifyBounce
     chineseAppSwitcher.chineseID = autoSwitch.chineseID
     chineseAppSwitcher.asciiID = autoSwitch.asciiID
+    capsToggler.enabled = autoSwitch.enabled && autoSwitch.capsToggle
+    capsToggler.chineseID = autoSwitch.chineseID
+    capsToggler.asciiID = autoSwitch.asciiID
     refreshStatusItem()
     if let panel = panel {
       panel.load(config: config, forDarkMode: false)

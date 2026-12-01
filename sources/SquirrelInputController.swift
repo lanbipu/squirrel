@@ -35,14 +35,35 @@ final class SquirrelInputController: IMKInputController {
   private var currentApp: String = ""
   private var slashTracker = SlashCommandTracker()
   private var isDirectAsciiClient = false
+  private var isServerActive = false
   private var clientActivationGeneration: UInt64 = 0
+  private var addressBarProbeGeneration: UInt64 = 0
+  private var addressBarFirstKeyProbed = false
+  private var pendingCommandShortcutReprobe = false
+  private(set) var addressBarProbeCount = 0
+  var addressBarProbeDelay: TimeInterval = 0.05
+  var frontmostAppProvider: () -> (bundleID: String?, pid: pid_t) = {
+    let app = NSWorkspace.shared.frontmostApplication
+    return (app?.bundleIdentifier, app?.processIdentifier ?? 0)
+  }
+  var windowListProvider: (pid_t) -> [WindowSnapshot] = AddressBarDetector.fetchWindows(forPID:)
+  var screenGeometryProvider: () -> (primaryHeight: CGFloat, screens: [CGRect]) = AddressBarDetector.currentScreensCG
   private var notificationObservers: [NSObjectProtocol] = []
   private var pendingReservedComments: [ReservedPropertyKey: Set<Int>?] = [:]
 
   func refreshDirectAsciiState() {
-    isDirectAsciiClient = NSApp.squirrelAppDelegate.clientActivated(bundleID: currentApp)
-    if !NSApp.squirrelAppDelegate.slashCommandConfig.enabled {
+    let delegate = NSApp.squirrelAppDelegate
+    addressBarFirstKeyProbed = false
+    pendingCommandShortcutReprobe = false
+    addressBarProbeCount = 0
+    addressBarProbeGeneration &+= 1
+    let passthrough = delegate.clientActivated(bundleID: currentApp)
+    setDirectAsciiClient(passthrough, notifyToggler: true)
+    if !delegate.slashCommandConfig.enabled {
       slashTracker.resetToStart()
+    }
+    if !passthrough && delegate.addressBarPolicy.applies(to: currentApp) {
+      scheduleAddressBarProbe(delay: addressBarProbeDelay)
     }
   }
 
@@ -64,6 +85,7 @@ final class SquirrelInputController: IMKInputController {
       if session == 0 {
         return false
       }
+      isServerActive = true
       clientActivationGeneration &+= 1
       slashTracker.resetClientSession()
       refreshDirectAsciiState()
@@ -112,16 +134,56 @@ final class SquirrelInputController: IMKInputController {
       }
 
       lastModifiers = modifiers
+      if changes.contains(.command) {
+        let delegate = NSApp.squirrelAppDelegate
+        if delegate.addressBarPolicy.applies(to: currentApp) {
+          if modifiers.contains(.command) {
+            if preedit.isEmpty {
+              pendingCommandShortcutReprobe = true
+            }
+          } else if pendingCommandShortcutReprobe {
+            // Command was pressed and released without a keyDown reaching IMK (menu-bar
+            // performKeyEquivalent such as Cmd+F / Cmd+L / Cmd+T in Chrome). Re-arm probing
+            // because BridgedContentView keeps the same IMK client across Address Bar <-> Find Bar.
+            pendingCommandShortcutReprobe = false
+            if preedit.isEmpty {
+              addressBarFirstKeyProbed = false
+              scheduleAddressBarProbe(delay: max(addressBarProbeDelay, 0.08))
+            }
+          }
+        } else {
+          pendingCommandShortcutReprobe = false
+        }
+      }
       let rimeRelevantChanges = changes.intersection([.capsLock, .shift, .control, .option, .command])
       if sentKey && (anyHandled || rimeRelevantChanges != [.command]) {
         rimeUpdate()
       }
 
     case .keyDown:
+      let delegate = NSApp.squirrelAppDelegate
+      let isAddressBarApp = delegate.addressBarPolicy.applies(to: currentApp)
+      let isFocusCommand = isAddressBarApp && modifiers.contains(.command) && Self.isFocusChangingCommand(event, modifiers: modifiers)
+      if modifiers.contains(.command) {
+        pendingCommandShortcutReprobe = false
+      } else if pendingCommandShortcutReprobe {
+        pendingCommandShortcutReprobe = false
+        if isAddressBarApp && preedit.isEmpty {
+          addressBarFirstKeyProbed = false
+        }
+      }
+      if isAddressBarApp && !isFocusCommand && !addressBarFirstKeyProbed && preedit.isEmpty {
+        addressBarFirstKeyProbed = true
+        applyAddressBarProbe(isFinal: true)
+      }
+      if isFocusCommand {
+        addressBarFirstKeyProbed = false
+        scheduleAddressBarProbe(delay: max(addressBarProbeDelay, 0.08))
+      }
       if isDirectAsciiClient {
         break
       }
-      let slashConfig = NSApp.squirrelAppDelegate.slashCommandConfig
+      let slashConfig = delegate.slashCommandConfig
       // Let client apps handle Command shortcuts.
       if modifiers.contains(.command) {
         if slashConfig.enabled {
@@ -277,6 +339,7 @@ final class SquirrelInputController: IMKInputController {
       let label = rimeAPI.get_state_label_abbreviated(session, "ascii_mode", state, true).asString
       NSApp.squirrelAppDelegate.updateStatusIcon(asciiMode: state, schemaLabel: label)
     }
+    isServerActive = true
     clientActivationGeneration &+= 1
     slashTracker.resetClientSession()
     refreshDirectAsciiState()
@@ -309,12 +372,25 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
+    let wasActive = isServerActive
+    isServerActive = false
+    if wasActive {
+      let now = CACurrentMediaTime()
+      let delegate = NSApp.squirrelAppDelegate
+      delegate.capsToggler.noteDeactivated(owner: ObjectIdentifier(self), now: now)
+      if delegate.addressBarPolicy.applies(to: currentApp) {
+        delegate.addressBarPolicy.clientDeactivated(now: now)
+      }
+    }
     clearChord()
     hidePalettes()
     commitComposition(sender)
     clientActivationGeneration &+= 1
+    addressBarProbeGeneration &+= 1
+    addressBarFirstKeyProbed = false
+    pendingCommandShortcutReprobe = false
     slashTracker.resetClientSession()
-    isDirectAsciiClient = false
+    setDirectAsciiClient(false, notifyToggler: false)
     if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
       panel.inputController = nil
     }
@@ -517,12 +593,93 @@ private extension SquirrelInputController {
           updateAppOptions()
         }
         if refreshDirectAscii {
+          isServerActive = true
           clientActivationGeneration &+= 1
           slashTracker.resetClientSession()
           refreshDirectAsciiState()
         }
       }
     }
+  }
+
+  func setDirectAsciiClient(_ active: Bool, notifyToggler: Bool = true) {
+    isDirectAsciiClient = active
+    if notifyToggler {
+      NSApp.squirrelAppDelegate.capsToggler.notePassthrough(
+        bundleID: currentApp,
+        active: active,
+        owner: ObjectIdentifier(self),
+        now: CACurrentMediaTime()
+      )
+    }
+  }
+
+  static func isFocusChangingCommand(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
+    guard let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
+    if modifiers.contains(.shift) {
+      return key == "a" || key == "n" || key == "t"
+    }
+    return key == "f" || key == "g" || key == "l" || key == "t" || key == "k" || key == "d" || key == "n"
+  }
+
+  func scheduleAddressBarProbe(delay: TimeInterval) {
+    addressBarProbeGeneration &+= 1
+    let probeGen = addressBarProbeGeneration
+    let activationGen = clientActivationGeneration
+    let expectedApp = currentApp
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self,
+            self.clientActivationGeneration == activationGen,
+            self.addressBarProbeGeneration == probeGen,
+            self.currentApp == expectedApp,
+            !self.addressBarFirstKeyProbed,
+            self.preedit.isEmpty else {
+        return
+      }
+      self.applyAddressBarProbe(isFinal: false)
+    }
+  }
+
+  func applyAddressBarProbe(isFinal: Bool) {
+    let delegate = NSApp.squirrelAppDelegate
+    guard delegate.addressBarPolicy.applies(to: currentApp) else { return }
+    addressBarProbeCount += 1
+    let outcome = probeAddressBarOutcome()
+    let shouldPassthrough = delegate.addressBarPolicy.resolve(outcome: outcome, isFinal: isFinal)
+    setDirectAsciiClient(shouldPassthrough, notifyToggler: true)
+  }
+
+  func probeAddressBarOutcome() -> AddressBarProbeOutcome {
+    guard let client = client else { return .indeterminate }
+    guard let rawAttrs = client.validAttributesForMarkedText() else {
+      return .indeterminate
+    }
+    let attrNames = rawAttrs.map { String(describing: $0) }
+    guard AddressBarDetector.isBrowserUI(attributes: attrNames) else {
+      return .notAddressBar
+    }
+
+    var caretCocoa = NSRect.zero
+    _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caretCocoa)
+    guard AddressBarDetector.isValidCaret(caretCocoa) else {
+      return .indeterminate
+    }
+
+    let (frontBundleID, frontPID) = frontmostAppProvider()
+    guard frontBundleID == currentApp, frontPID > 0 else {
+      return .indeterminate
+    }
+
+    let (primaryHeight, screens) = screenGeometryProvider()
+    let caretCG = AddressBarDetector.cocoaRectToCG(caretCocoa, primaryScreenHeight: primaryHeight)
+    let windows = windowListProvider(frontPID)
+    guard !windows.isEmpty else {
+      return .indeterminate
+    }
+
+    return AddressBarDetector.isToolbarCaret(caret: caretCG, windows: windows, screens: screens)
+      ? .addressBar
+      : .notAddressBar
   }
 
   func queryCaretLocation() -> Int? {
