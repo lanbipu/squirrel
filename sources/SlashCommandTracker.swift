@@ -10,6 +10,7 @@ struct SlashCommandConfig: Equatable {
   var enabled = false
   var triggerAfterSpace = true
   var triggerAfterPunct = true
+  var triggerAt = true
   var idleTimeout: TimeInterval = 15
 
   static func load(from config: SquirrelConfig) -> SlashCommandConfig {
@@ -17,6 +18,7 @@ struct SlashCommandConfig: Equatable {
     result.enabled = config.getBool("slash_command/enable") ?? false
     result.triggerAfterSpace = config.getBool("slash_command/trigger_after_space") ?? true
     result.triggerAfterPunct = config.getBool("slash_command/trigger_after_punct") ?? true
+    result.triggerAt = config.getBool("slash_command/trigger_at") ?? true
     if let timeout = config.getDouble("slash_command/idle_timeout"), timeout.isFinite && timeout > 0 {
       result.idleTimeout = TimeInterval(timeout)
     }
@@ -50,14 +52,21 @@ struct SlashCommandTracker {
     case unknown
   }
 
+  private enum Trigger {
+    case slash
+    case at
+  }
+
   private(set) var isActive = false
   private(set) var depth = 0
+  private var trigger: Trigger = .slash
   private var pathLike = false
   private var lastWasBackslash = false
   private var lengthKnown = true
   private var lastActivity: TimeInterval = 0
   private var origin: Int?
   private var sawAdvance = false
+  private var caretExact = false
   private var lastKeyWasEscape = false
   private var lastKeyWasSelectAll = false
   private var trustsLocationZero = false
@@ -227,26 +236,29 @@ struct SlashCommandTracker {
     let command = modifiers.intersection(Self.commandMask)
 
     guard isActive else {
-      guard command.isEmpty, !modifiers.contains(.shift), characters == "/", canTrigger() else {
+      guard command.isEmpty else {
         return .processNormally
       }
-      let (context, loc) = preceding()
-      let trigger = boundary(context, config)
-      guard trigger.hit else {
-        return .processNormally
+      if characters == "/" {
+        guard !modifiers.contains(.shift), canTrigger() else {
+          return .processNormally
+        }
+        let (context, loc) = preceding()
+        let matched = boundary(context, config)
+        guard matched.hit else {
+          return .processNormally
+        }
+        activate(trigger: .slash, origin: loc, pathLike: matched.tilde, now: now)
+        return .passthrough
       }
-      isActive = true
-      depth = 1
-      pathLike = trigger.tilde
-      lastWasBackslash = false
-      lengthKnown = true
-      lastActivity = now
-      origin = loc
-      sawAdvance = false
-      lastKeyWasEscape = false
-      lastKeyWasSelectAll = false
-      push(.other)
-      return .passthrough
+      if characters == "@", config.triggerAt {
+        guard canTrigger() else {
+          return .processNormally
+        }
+        activate(trigger: .at, origin: location(), pathLike: false, now: now)
+        return .passthrough
+      }
+      return .processNormally
     }
 
     if !command.isEmpty {
@@ -256,7 +268,12 @@ struct SlashCommandTracker {
     lastActivity = now
     switch Int(keyCode) {
     case kVK_Return, kVK_ANSI_KeypadEnter:
-      resetToStart()
+      if trigger == .at {
+        resetToUnknown()
+        push(.space)
+      } else {
+        resetToStart()
+      }
     case kVK_Escape:
       deactivate()
       lastKeyWasEscape = true
@@ -268,7 +285,10 @@ struct SlashCommandTracker {
         deactivate()
       }
     case kVK_Tab:
-      if pathLike {
+      if trigger == .at {
+        resetToUnknown()
+        push(.space)
+      } else if pathLike {
         lengthKnown = false
       } else {
         resetToUnknown()
@@ -294,7 +314,7 @@ struct SlashCommandTracker {
         return .processNormally
       }
       // Exit immediately on // or /* comment openings.
-      if depth == 1, !pathLike, ch == "/" || ch == "*" {
+      if trigger == .slash, depth == 1, !pathLike, ch == "/" || ch == "*" {
         push(.other)
         deactivate()
         return .passthrough
@@ -308,6 +328,22 @@ struct SlashCommandTracker {
     return .passthrough
   }
 
+  private mutating func activate(trigger: Trigger, origin: Int?, pathLike: Bool, now: TimeInterval) {
+    isActive = true
+    depth = 1
+    self.trigger = trigger
+    self.pathLike = pathLike
+    lastWasBackslash = false
+    lengthKnown = true
+    lastActivity = now
+    self.origin = origin
+    sawAdvance = false
+    caretExact = false
+    lastKeyWasEscape = false
+    lastKeyWasSelectAll = false
+    push(.other)
+  }
+
   private mutating func advance(_ cls: CharClass) {
     push(cls)
     depth += 1
@@ -317,22 +353,40 @@ struct SlashCommandTracker {
   private mutating func deactivate() {
     isActive = false
     depth = 0
+    trigger = .slash
     origin = nil
     pathLike = false
     lastWasBackslash = false
   }
 
-  // Caret must stay within [origin, origin + depth + caretSlack]; async client insertion only lags slightly.
+  // Caret must stay within [origin, origin + depth + caretSlack] while typing continuously;
+  // once settled (>0.3s), enforce exact expected caret for clients that report exact offsets.
   private mutating func hasDrifted(_ loc: Int?, now: TimeInterval) -> Bool {
-    guard let loc, let origin else { return false }
+    guard let loc, var origin else { return false }
+    let settled = now - lastActivity > 0.3
+    // R2: origin sampled right after a commit may be stale; rebase once on the first key after '@'.
+    if trigger == .at, depth == 1, !settled, loc < origin || loc > origin + depth + Self.caretSlack {
+      origin = loc - depth
+      self.origin = origin
+    }
     if loc > origin {
       sawAdvance = true
     }
     if loc < origin {
       return true
     }
-    if lengthKnown && loc > origin + depth + Self.caretSlack {
-      return true
+    if lengthKnown {
+      let expected = origin + depth
+      // R1: lag slack only applies while typing continuously.
+      if loc > expected + (settled ? 0 : Self.caretSlack) {
+        return true
+      }
+      if settled && caretExact && loc != expected {
+        return true
+      }
+      if loc == expected {
+        caretExact = true
+      }
     }
     return sawAdvance && loc == origin && now - lastActivity > 0.15
   }

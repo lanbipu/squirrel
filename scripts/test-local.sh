@@ -521,6 +521,7 @@ schema:
   name: TestPolicyOff
 slash_command:
   enable: false
+  trigger_at: false
   idle_timeout: -5
 auto_switch:
   enable: false
@@ -723,8 +724,8 @@ func runAllTests() {
     // SlashCommandConfig & AutoSwitchSettings loading: defaults, bad timeout, enable:false, conflicts
     let defSlash = SlashCommandConfig.load(from: base)
     let defAuto = AutoSwitchSettings.load(from: base)
-    expect(!defSlash.enabled && defSlash.triggerAfterSpace && defSlash.triggerAfterPunct && defSlash.idleTimeout == 15,
-           "SlashCommandConfig: defaults when section absent")
+    expect(!defSlash.enabled && defSlash.triggerAfterSpace && defSlash.triggerAfterPunct && defSlash.triggerAt && defSlash.idleTimeout == 15,
+           "SlashCommandConfig: defaults when section absent (triggerAt=true)")
     expect(!defAuto.enabled && !defAuto.verifyBounce && defAuto.launcherApps.isEmpty && defAuto.passthroughApps.isEmpty && defAuto.chineseApps.isEmpty &&
            defAuto.asciiID == "com.apple.keylayout.ABC" && defAuto.chineseID == "im.rime.inputmethod.Squirrel.Hans",
            "AutoSwitchSettings: defaults when section absent")
@@ -734,8 +735,8 @@ func runAllTests() {
     let onSlash = SlashCommandConfig.load(from: onCfg)
     var onWarnings = [String]()
     let onAuto = AutoSwitchSettings.load(from: onCfg) { onWarnings.append($0) }
-    expect(onSlash.enabled && !onSlash.triggerAfterSpace && onSlash.triggerAfterPunct && onSlash.idleTimeout == 22,
-           "SlashCommandConfig: parses explicit enable/trigger/timeout values")
+    expect(onSlash.enabled && !onSlash.triggerAfterSpace && onSlash.triggerAfterPunct && onSlash.triggerAt && onSlash.idleTimeout == 22,
+           "SlashCommandConfig: parses explicit enable/trigger/timeout values and defaults trigger_at=true")
     expect(onAuto.enabled && onAuto.verifyBounce && onAuto.asciiID == "com.apple.keylayout.US" &&
            onAuto.launcherApps == ["com.apple.Spotlight"] &&
            onAuto.passthroughApps == ["com.apple.Spotlight", "com.apple.Terminal", "org.blenderfoundation.blender"] &&
@@ -747,8 +748,8 @@ func runAllTests() {
     expect(offCfg.open(schemaID: "test_policy_off", baseConfig: nil), "Config: open test_policy_off")
     let offSlash = SlashCommandConfig.load(from: offCfg)
     let offAuto = AutoSwitchSettings.load(from: offCfg)
-    expect(!offSlash.enabled && offSlash.idleTimeout == 15,
-           "SlashCommandConfig: negative idle_timeout falls back to 15")
+    expect(!offSlash.enabled && !offSlash.triggerAt && offSlash.idleTimeout == 15,
+           "SlashCommandConfig: parses explicit trigger_at=false and negative idle_timeout falls back to 15")
     expect(!offAuto.enabled && !offAuto.verifyBounce && offAuto.launcherApps.isEmpty && offAuto.passthroughApps.isEmpty && offAuto.chineseApps.isEmpty,
            "AutoSwitchSettings: enable=false yields empty app sets")
     offCfg.close()
@@ -1203,18 +1204,21 @@ func runAllTests() {
       var text: [Character] = []
       var now: TimeInterval = 100.0
       var mode = "native"
-      var queries = 0
+      var precedingQueries = 0
+      var locationQueries = 0
+      var queries: Int { precedingQueries + locationQueries }
+      var canTriggerValue = true
       var cfg = SlashCommandConfig(enabled: true)
 
       func ctx() -> (SlashPrecedingContext, Int?) {
-        queries += 1
+        precedingQueries += 1
         if mode == "term" { return (.locationZero, 0) }
         if mode == "na" { return (.unavailable, nil) }
         return (text.isEmpty ? .locationZero : .character(text.last!), text.count)
       }
 
       func loc() -> Int? {
-        queries += 1
+        locationQueries += 1
         if mode == "term" { return 0 }
         if mode == "na" { return nil }
         return text.count
@@ -1230,7 +1234,7 @@ func runAllTests() {
           modifiers: mods,
           now: now,
           config: cfg,
-          canTrigger: { true },
+          canTrigger: { self.canTriggerValue },
           preceding: ctx,
           location: loc
         )
@@ -1243,7 +1247,7 @@ func runAllTests() {
           if code == kVK_Delete { _ = text.popLast() }
           if let c = s?.first, c.isNumber || c == " " { text.append(c) }
           if code == kVK_Return { text = [] }
-        } else if d == .passthrough && mods.isEmpty {
+        } else if d == .passthrough && mods.isDisjoint(with: [.command, .control, .option]) {
           if code == kVK_Delete {
             _ = text.popLast()
           } else if code == kVK_Return {
@@ -1257,7 +1261,16 @@ func runAllTests() {
       }
 
       func type(_ s: String) -> [SlashKeyDecision] {
-        s.map { key($0 == " " ? kVK_Space : ($0 == "/" ? kVK_ANSI_Slash : kVK_ANSI_P), String($0)) }
+        s.map { ch in
+          switch ch {
+          case " ": return key(kVK_Space, " ")
+          case "/": return key(kVK_ANSI_Slash, "/")
+          case "@": return key(kVK_ANSI_2, "@", .shift)
+          default:
+            let mods: NSEvent.ModifierFlags = ch.isUppercase ? .shift : []
+            return key(kVK_ANSI_P, String(ch), mods)
+          }
+        }
       }
 
       func commit(_ s: String) {
@@ -1394,11 +1407,84 @@ func runAllTests() {
       expect(s.pass("/tmp/a"), "Slash[\(mode)]: /tmp/a activates pathLike")
       s.key(kVK_ANSI_Backslash, "\\")
       expect(s.pass(" b") && s.tracker.isActive, "Slash[\(mode)]: escaped space in pathLike stays active")
+
+      // '@' passthrough tests across native / term / na
+      s = makeSim()
+      expect(s.pass("@src") && s.tracker.isActive && s.precedingQueries == 0,
+             "At[\(mode)]: empty input @src passes through with 0 preceding queries")
+
+      s = makeSim(); s.commit("你好")
+      expect(s.pass("@src") && s.tracker.isActive && s.precedingQueries == 0,
+             "At[\(mode)]: after Chinese 你好 @src passes through with 0 preceding queries")
+
+      s = makeSim(); _ = s.type("2026")
+      expect(s.pass("@") && s.tracker.isActive && s.precedingQueries == 0,
+             "At[\(mode)]: after digits 2026 @ passes through with 0 preceding queries")
+
+      s = makeSim()
+      expect(s.pass("@/components/Button") && s.tracker.isActive && s.precedingQueries == 0,
+             "At[\(mode)]: @/components/Button passes through without early // exit")
+
+      s = makeSim()
+      expect(s.pass("@src/my"), "At[\(mode)]: @src/my enters pathLike")
+      s.key(kVK_ANSI_Backslash, "\\")
+      expect(s.pass(" file") && s.tracker.isActive, "At[\(mode)]: escaped space in @ path stays active")
+
+      s = makeSim()
+      expect(s.pass("@src ") && !s.tracker.isActive, "At[\(mode)]: Space exits @ passthrough")
+      expect(s.pass("//") && !s.tracker.isActive, "At[\(mode)]: trigger resets to .slash after @ exits (// exits immediately)")
+
+      s = makeSim(); _ = s.pass("@src"); s.key(kVK_Tab, "\t")
+      expect(!s.tracker.isActive, "At[\(mode)]: Tab exits @ passthrough")
+
+      s = makeSim(); _ = s.pass("@src/"); s.key(kVK_Tab, "\t")
+      expect(!s.tracker.isActive, "At[\(mode)]: Tab exits @ passthrough even after '/'")
+
+      s = makeSim(); _ = s.pass("@src"); s.key(kVK_Return, "\r")
+      expect(!s.tracker.isActive, "At[\(mode)]: Return exits @ passthrough")
+
+      s = makeSim(); _ = s.pass("@src"); s.key(kVK_Escape, "\u{1b}")
+      expect(!s.tracker.isActive, "At[\(mode)]: Esc exits @ passthrough")
+
+      s = makeSim(); s.commit("看下"); _ = s.pass("@ab")
+      for _ in 0..<3 { s.key(kVK_Delete, "\u{7f}") }
+      expect(!s.tracker.isActive && !s.pass("/"),
+             "At[\(mode)]: backspacing past @ exits and restores prior Chinese boundary")
+
+      s = makeSim(); _ = s.pass("@src"); s.key(kVK_ANSI_C, "c", .control)
+      expect(!s.tracker.isActive, "At[\(mode)]: Ctrl+C exits @ passthrough")
+
+      s = makeSim(); _ = s.pass("@src"); s.now += 16
+      expect(!s.pass("a") && !s.tracker.isActive, "At[\(mode)]: idle timeout exits @ passthrough")
+
+      if mode != "native" {
+        s = makeSim(); s.cfg.triggerAfterSpace = false
+        _ = s.pass("@src"); s.key(kVK_Return, "\r")
+        expect(!s.pass("/"), "At[\(mode)]: Return leaves space boundary (not line start), so / does not trigger when trigger_after_space=false")
+
+        s = makeSim(); s.cfg.triggerAfterSpace = false
+        _ = s.pass("@src/"); s.key(kVK_Tab, "\t")
+        expect(!s.pass("/"), "At[\(mode)]: Tab leaves space boundary (not line start), so / does not trigger when trigger_after_space=false")
+      }
+
+      s = makeSim(); s.cfg.triggerAt = false
+      expect(s.key(kVK_ANSI_2, "@", .shift) == .processNormally && !s.tracker.isActive && s.queries == 0,
+             "At[\(mode)]: trigger_at=false does not trigger and performs 0 IPC")
+
+      s = makeSim(); s.canTriggerValue = false
+      expect(s.key(kVK_ANSI_2, "@", .shift) == .processNormally && !s.tracker.isActive && s.queries == 0,
+             "At[\(mode)]: canTrigger=false does not trigger and performs 0 IPC")
+
+      s = makeSim()
+      expect(s.key(kVK_ANSI_2, "@", .option) == .processNormally && !s.tracker.isActive && s.queries == 0,
+             "At[\(mode)]: Option+2 does not trigger and performs 0 IPC")
     }
 
     // Native caret drift detection, Chromium lag slack, trusted locationZero & shadow tail overflow
     var drift = SlashSim(); drift.commit("你好 "); _ = drift.pass("/co"); drift.text += Array("mpact ")
     expect(!drift.pass("n"), "Slash[drift]: mouse completion jump exits")
+    drift = SlashSim(); drift.commit("看下"); _ = drift.pass("@src"); drift.text += Array("/SlashCommandTracker.swift ")
+    expect(!drift.pass("n"), "At[drift]: mouse completion jump exits @ passthrough")
     drift = SlashSim(); drift.commit("你好 "); _ = drift.pass("/co"); drift.text = Array("你")
     expect(!drift.pass("n"), "Slash[drift]: mouse click before origin exits")
     drift = SlashSim(); drift.commit("你好 "); _ = drift.pass("/co"); drift.text = Array("你好 ")
@@ -1428,6 +1514,137 @@ func runAllTests() {
                                  preceding: { (.character(" "), 8) }, location: { 8 })
       expect(d4 == .processNormally && !t.isActive,
              "Slash[drift]: jump > origin+depth+2 still exits slash mode")
+    }
+
+    // R1 & R2: settled mouse-completion drift exit, no false exits, and stale post-commit '@' origin rebase
+    do {
+      let cfg = SlashCommandConfig(enabled: true)
+      func evalChar(_ t: inout SlashCommandTracker, _ ch: Character, now: TimeInterval, loc: Int?,
+                    preceding: SlashPrecedingContext = .locationZero) -> SlashKeyDecision {
+        let code: Int
+        let mods: NSEvent.ModifierFlags
+        switch ch {
+        case "/": code = kVK_ANSI_Slash; mods = []
+        case "@": code = kVK_ANSI_2; mods = .shift
+        case " ": code = kVK_Space; mods = []
+        default: code = kVK_ANSI_P; mods = ch.isUppercase ? .shift : []
+        }
+        let s = String(ch)
+        return t.evaluateKeyDown(
+          keyCode: UInt16(code), characters: s, charactersIgnoringModifiers: s,
+          modifiers: mods, now: now, config: cfg, canTrigger: { true },
+          preceding: { (preceding, loc) }, location: { loc }
+        )
+      }
+
+      // R1-1..5: pause 1s after mouse completion -> exits back to Chinese
+      var r1 = SlashSim(); _ = r1.pass("@"); r1.text = Array("@李 "); r1.now += 1.0
+      expect(!r1.pass("n") && !r1.tracker.isActive, "R1: pause 1s after @ -> @李  exits to Chinese")
+
+      r1 = SlashSim(); _ = r1.pass("@fo"); r1.text = Array("@foo "); r1.now += 1.0
+      expect(!r1.pass("n") && !r1.tracker.isActive, "R1: pause 1s after @fo -> @foo  exits to Chinese")
+
+      r1 = SlashSim(); _ = r1.pass("@zhang"); r1.text = Array("@张三 "); r1.now += 1.0
+      expect(!r1.pass("n") && !r1.tracker.isActive, "R1: pause 1s after @zhang -> @张三  exits to Chinese")
+
+      r1 = SlashSim(); r1.commit("看下"); _ = r1.pass("@src"); r1.text = Array("看下\u{FFFC} "); r1.now += 1.0
+      expect(!r1.pass("n") && !r1.tracker.isActive, "R1: pause 1s after 看下@src -> 看下￼  exits to Chinese")
+
+      r1 = SlashSim(); _ = r1.pass("/plan"); r1.text = Array("/plan "); r1.now += 1.0
+      expect(!r1.pass("n") && !r1.tracker.isActive, "R1: pause 1s after /plan -> /plan  exits to Chinese")
+
+      // R1 no false exits: native fast typing (0.05s) and slow typing (1s/key)
+      for (label, dt) in [("fast 0.05s", 0.05), ("slow 1.0s", 1.0)] {
+        for input in ["@src/foo", "/plan"] {
+          var t = SlashCommandTracker()
+          var now = 10.0
+          var loc = 0
+          var allPass = true
+          for ch in input {
+            let d = evalChar(&t, ch, now: now, loc: loc, preceding: loc == 0 ? .lineStart : .character("a"))
+            if d != .passthrough { allPass = false }
+            loc += 1
+            now += dt
+          }
+          expect(allPass && t.isActive, "R1[no-false-exit]: native \(label) \(input) stays active")
+        }
+      }
+
+      // R1 no false exits: continuous typing with lag +1 and lag +2
+      for lag in [1, 2] {
+        for input in ["@src", "/plan"] {
+          var t = SlashCommandTracker()
+          var now = 10.0
+          var allPass = true
+          for (idx, ch) in input.enumerated() {
+            let loc = idx == 0 ? 2 : 2 + idx + lag
+            let d = evalChar(&t, ch, now: now, loc: loc, preceding: .character(" "))
+            if d != .passthrough { allPass = false }
+            now += 0.1
+          }
+          expect(allPass && t.isActive, "R1[no-false-exit]: continuous lag +\(lag) \(input) stays active")
+        }
+      }
+
+      // R1 no false exits: constant location 0 or constant location 2 (1s/key)
+      for constLoc in [0, 2] {
+        for input in ["@src", "/plan"] {
+          var t = SlashCommandTracker()
+          var now = 10.0
+          var allPass = true
+          for ch in input {
+            let d = evalChar(&t, ch, now: now, loc: constLoc, preceding: .locationZero)
+            if d != .passthrough { allPass = false }
+            now += 1.0
+          }
+          expect(allPass && t.isActive, "R1[no-false-exit]: constant loc=\(constLoc) 1s/key \(input) stays active")
+        }
+      }
+
+      // R1 no false exits: xterm.js where only uppercase letters advance location (@README, 1s/key)
+      do {
+        var t = SlashCommandTracker()
+        var now = 10.0
+        var loc = 0
+        var allPass = true
+        for ch in "@README" {
+          let d = evalChar(&t, ch, now: now, loc: loc)
+          if d != .passthrough { allPass = false }
+          if ch.isUppercase { loc += 1 }
+          now += 1.0
+        }
+        expect(allPass && t.isActive, "R1[no-false-exit]: xterm uppercase-only loc @README (1s/key) stays active")
+      }
+
+      // R2: stale post-commit origin too large (看下, origin=7) -> rebases on first key after '@'
+      do {
+        var t = SlashCommandTracker()
+        t.noteCommittedText("看下")
+        let d0 = evalChar(&t, "@", now: 10.0, loc: 7)
+        let d1 = evalChar(&t, "s", now: 10.1, loc: 3)
+        let d2 = evalChar(&t, "r", now: 10.2, loc: 4)
+        let d3 = evalChar(&t, "c", now: 10.3, loc: 5)
+        expect(d0 == .passthrough && d1 == .passthrough && d2 == .passthrough && d3 == .passthrough && t.isActive,
+               "R2: stale high origin=7 after 看下 rebases so @src stays passthrough")
+        let dClick = evalChar(&t, "n", now: 11.3, loc: 4)
+        expect(dClick == .processNormally && !t.isActive,
+               "R2+R1: rebased origin=2 still detects settled mouse completion 看下￼ ")
+      }
+
+      // R2: stale post-commit origin too small (帮我看下, origin=0) -> rebases on first key after '@'
+      do {
+        var t = SlashCommandTracker()
+        t.noteCommittedText("帮我看下")
+        let d0 = evalChar(&t, "@", now: 10.0, loc: 0)
+        let d1 = evalChar(&t, "s", now: 10.1, loc: 5)
+        let d2 = evalChar(&t, "r", now: 10.2, loc: 6)
+        let d3 = evalChar(&t, "c", now: 10.3, loc: 7)
+        expect(d0 == .passthrough && d1 == .passthrough && d2 == .passthrough && d3 == .passthrough && t.isActive,
+               "R2: stale low origin=0 after 帮我看下 rebases so @src stays passthrough")
+        let dClick = evalChar(&t, "n", now: 11.3, loc: 12)
+        expect(dClick == .processNormally && !t.isActive,
+               "R2+R1: rebased origin=4 still detects settled mouse completion")
+      }
     }
 
     // P1-2: trusted locationZero after observing caret > 0 (mouse Send, empty box + Cmd+C/arrow, menu-consumed Cmd+A)
@@ -1781,6 +1998,30 @@ func runAllTests() {
     expect(!hSlash && !hP && !hSpace && hAfterSpace,
            "SquirrelInputController: /p<Space> passes through then returns to Chinese on 'n'")
     ctrl.deactivateServer(slashClient)
+
+    // Real controller '@' passthrough: '@' and 's' return false (0 preceding substring queries), Space returns false, then 'n' returns true
+    let atClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(atClient)
+    let hAt = ctrl.handle(makeKeyDown("@", keyCode: kVK_ANSI_2, modifiers: .shift), client: atClient)
+    if !hAt { atClient.buffer += "@" }
+    let atSubQueries = atClient.substringQueries
+    let hAtS = ctrl.handle(makeKeyDown("s", keyCode: kVK_ANSI_S), client: atClient)
+    if !hAtS { atClient.buffer += "s" }
+    let hAtSpace = ctrl.handle(makeKeyDown(" ", keyCode: kVK_Space), client: atClient)
+    if !hAtSpace { atClient.buffer += " " }
+    let hAtAfterSpace = ctrl.handle(makeKeyDown("n", keyCode: kVK_ANSI_N), client: atClient)
+    expect(!hAt && !hAtS && !hAtSpace && hAtAfterSpace && atSubQueries == 0,
+           "SquirrelInputController: @s<Space> passes through (0 substring IPC) then returns to Chinese on 'n'")
+    ctrl.deactivateServer(atClient)
+
+    // Real controller active preedit + '@': typing 'f' then '@' hands '@' to librime email recognizer (returns true)
+    let emailClient = RecordingClient(bundleID: "com.apple.Notes")
+    ctrl.activateServer(emailClient)
+    let hEmailF = ctrl.handle(makeKeyDown("f", keyCode: kVK_ANSI_F), client: emailClient)
+    let hEmailAt = ctrl.handle(makeKeyDown("@", keyCode: kVK_ANSI_2, modifiers: .shift), client: emailClient)
+    expect(hEmailF && hEmailAt && emailClient.selectedRangeQueries == 0 && emailClient.substringQueries == 0,
+           "SquirrelInputController: composing 'f' then '@' hands '@' to librime email rule with 0 cursor IPC")
+    ctrl.deactivateServer(emailClient)
 
     // After committing Chinese text '男', typing '/' is handled by librime (not slash passthrough)
     let midWordClient = RecordingClient(bundleID: "com.apple.Notes")
