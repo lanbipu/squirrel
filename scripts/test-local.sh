@@ -197,6 +197,15 @@ run_bundle_checks() {
       }
     ' "$built_ice")"
     assert_eq "true" "${melt_user_dict:-MISSING}" "melt_eng/enable_user_dict=true in ~/Library/Rime/build/rime_ice.schema.yaml"
+    local pp_user_dict
+    pp_user_dict="$(awk '
+      /^personal_phrases:[[:space:]]*$/ { in_pp=1; next }
+      in_pp && /^[^[:space:]#]/ { in_pp=0 }
+      in_pp && /^[[:space:]]+user_dict:[[:space:]]*/ {
+        val=$0; sub(/^.*user_dict:[[:space:]]*/, "", val); sub(/[[:space:]]*(#.*)?$/, "", val); gsub(/^["\x27]|["\x27]$/, "", val); print val; exit
+      }
+    ' "$built_ice")"
+    assert_eq "personal_phrases" "${pp_user_dict:-MISSING}" "personal_phrases/user_dict=personal_phrases in ~/Library/Rime/build/rime_ice.schema.yaml"
   else
     fail "Missing compiled schema: $built_ice"
   fi
@@ -394,7 +403,7 @@ run_swift_unit_tests() {
     [[ "$(basename "$f")" == "squirrel.yaml" ]] && continue
     ln -s "$f" "$test_rime_dir/build/$(basename "$f")"
   done
-  for f in "$RIME_USER_DIR"/*.gram "$RIME_USER_DIR"/en_dicts "$RIME_USER_DIR"/custom_phrase.txt; do
+  for f in "$RIME_USER_DIR"/*.gram "$RIME_USER_DIR"/en_dicts "$RIME_USER_DIR"/custom_phrase.txt "$RIME_USER_DIR"/personal_phrases.txt; do
     [[ -e "$f" ]] || continue
     ln -s "$f" "$test_rime_dir/$(basename "$f")"
   done
@@ -1087,6 +1096,84 @@ func runAllTests() {
     let (resizedHit, _, _) = realView?.click(at: NSPoint(x: (realView?.bounds.width ?? 0) - 24, y: 14)) ?? (nil, nil, nil)
     expect(resizedHit == 2,
            "SquirrelPanel(macos_light): view.click(at:) hits candidate 2 immediately after resize")
+
+    // Verify linear wrapping of long email/hyphenated candidates (forced multi-line even on wide external displays)
+    // never orphans a label or splits an email mid-token
+    let emailCandidates = [
+      "alpha.one@example.com",
+      "beta.two@example.org",
+      "gamma-three@example.net",
+      "delta-four@example.com",
+      "epsilon.five@example.io",
+      "zeta-six@example.com",
+      "eta.seven@example.org",
+      "theta-eight@example.net"
+    ]
+    realPanel.update(
+      preedit: "", selRange: .empty, caretPos: 0,
+      candidates: emailCandidates,
+      comments: Array(repeating: "", count: emailCandidates.count),
+      labels: ["1", "2", "3", "4", "5", "6", "7", "8"],
+      highlighted: 3, page: 0, lastPage: true, update: true
+    )
+    if let rv = realView {
+      var lineRanges: [NSRange] = []
+      let lm = rv.textLayoutManager
+      lm.enumerateTextLayoutFragments(from: lm.documentRange.location, options: [.ensuresLayout]) { frag in
+        let fragOff = lm.offset(from: lm.documentRange.location, to: frag.rangeInElement.location)
+        for lf in frag.textLineFragments {
+          lineRanges.append(NSRange(location: fragOff + lf.characterRange.location, length: lf.characterRange.length))
+        }
+        return true
+      }
+      var allIntact = rv.candidateRanges.count == emailCandidates.count
+      for candRange in rv.candidateRanges {
+        let onSingleLine = lineRanges.contains { lr in
+          candRange.location >= lr.location && NSMaxRange(candRange) <= NSMaxRange(lr)
+        }
+        if !onSingleLine { allIntact = false }
+      }
+      expect(lineRanges.count >= 2 && allIntact,
+             "SquirrelPanel(macos_light): linear wrap forces multi-line and keeps all 8 email candidates (label+body) intact on single lines (lines=\(lineRanges.count))")
+    }
+
+    // Verify >32-char spaced candidate still glues its label to the candidate's first character on wrap (no orphaned label)
+    let longSpacedCandidates = [
+      "alpha.one@example.com",
+      "beta.two@example.org",
+      "gamma-three@example.net",
+      "delta-four@example.com",
+      "epsilon.five@example.io",
+      "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+    ]
+    realPanel.update(
+      preedit: "", selRange: .empty, caretPos: 0,
+      candidates: longSpacedCandidates,
+      comments: Array(repeating: "", count: longSpacedCandidates.count),
+      labels: ["1", "2", "3", "4", "5", "6"],
+      highlighted: 0, page: 0, lastPage: true, update: true
+    )
+    if let rv = realView, rv.candidateRanges.count == longSpacedCandidates.count {
+      let fullText = (rv.textView.textContentStorage?.attributedString?.string ?? "") as NSString
+      let lastCandRange = rv.candidateRanges[5]
+      let lastCandPrefix = NSRange(location: lastCandRange.location, length: min(lastCandRange.length, 4)) // "6  o"
+      let lm = rv.textLayoutManager
+      var lineCount = 0
+      var labelGlued = false
+      lm.enumerateTextLayoutFragments(from: lm.documentRange.location, options: [.ensuresLayout]) { frag in
+        let fragOff = lm.offset(from: lm.documentRange.location, to: frag.rangeInElement.location)
+        for lf in frag.textLineFragments {
+          lineCount += 1
+          let lr = NSRange(location: fragOff + lf.characterRange.location, length: lf.characterRange.length)
+          if lastCandPrefix.location >= lr.location && NSMaxRange(lastCandPrefix) <= NSMaxRange(lr) {
+            labelGlued = true
+          }
+        }
+        return true
+      }
+      expect(lineCount >= 2 && labelGlued && fullText.substring(with: lastCandPrefix).hasPrefix("6"),
+             "SquirrelPanel(macos_light): >32-char spaced candidate wraps (lines=\(lineCount)) while keeping label glued to candidate start (no orphan)")
+    }
     realPanel.hide()
   }
 
@@ -2957,6 +3044,213 @@ static void check_not_in_topN(RimeSessionId sid, const char *input, const char *
   }
 }
 
+typedef struct {
+  char text[128];
+  char code[64];
+  int weight;
+} PersonalPhraseRow;
+
+static int cmp_personal_row(const void *a, const void *b) {
+  const PersonalPhraseRow *pa = (const PersonalPhraseRow *)a;
+  const PersonalPhraseRow *pb = (const PersonalPhraseRow *)b;
+  if (pa->weight != pb->weight) return (pb->weight > pa->weight) ? 1 : -1;
+  return strcmp(pa->text, pb->text);
+}
+
+static int collect_all_pages(RimeSessionId sid, const char *code, char out[][128], int max_out) {
+  reset_session(sid);
+  for (const unsigned char *p = (const unsigned char *)code; *p; ++p) {
+    api->process_key(sid, *p, 0);
+  }
+  int total = 0;
+  for (int page = 0; page < 10; ++page) {
+    RIME_STRUCT(RimeContext, ctx);
+    if (!api->get_context(sid, &ctx)) break;
+    int n = ctx.menu.num_candidates;
+    for (int i = 0; i < n && total < max_out; ++i) {
+      strncpy(out[total], ctx.menu.candidates[i].text, 127);
+      out[total][127] = '\0';
+      total++;
+    }
+    Bool last = ctx.menu.is_last_page;
+    api->free_context(&ctx);
+    if (last || n == 0) break;
+    if (!api->process_key(sid, '=', 0)) break;
+  }
+  api->clear_composition(sid);
+  return total;
+}
+
+static void run_personal_phrases_tests(RimeSessionId sid, const char *user_dir) {
+  int pp_start = g_pass + g_fail;
+  int pp_fail0 = g_fail;
+
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/personal_phrases.txt", user_dir);
+  FILE *fp = fopen(path, "r");
+  if (!fp) {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] personal_phrases: missing %s\n", path);
+    return;
+  }
+
+  PersonalPhraseRow rows[128];
+  int nrows = 0;
+  char codes[32][64];
+  int ncodes = 0;
+  bool cap_overflow = false;
+  char line[512];
+  while (fgets(line, sizeof(line), fp)) {
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
+      line[--len] = '\0';
+    }
+    if (len == 0 || line[0] == '#') continue;
+    char *t1 = strchr(line, '\t');
+    if (!t1) continue;
+    *t1 = '\0';
+    char *code_str = t1 + 1;
+    char *t2 = strchr(code_str, '\t');
+    int weight = 0;
+    if (t2) {
+      *t2 = '\0';
+      weight = atoi(t2 + 1);
+    }
+    while (*code_str == ' ' || *code_str == '\t') code_str++;
+    size_t clen = strlen(code_str);
+    while (clen > 0 && (code_str[clen - 1] == ' ' || code_str[clen - 1] == '\t')) code_str[--clen] = '\0';
+    if (line[0] == '\0' || code_str[0] == '\0') continue;
+    if (nrows >= 128) { cap_overflow = true; break; }
+    strncpy(rows[nrows].text, line, sizeof(rows[nrows].text) - 1);
+    rows[nrows].text[sizeof(rows[nrows].text) - 1] = '\0';
+    strncpy(rows[nrows].code, code_str, sizeof(rows[nrows].code) - 1);
+    rows[nrows].code[sizeof(rows[nrows].code) - 1] = '\0';
+    rows[nrows].weight = weight;
+    nrows++;
+
+    bool seen = false;
+    for (int c = 0; c < ncodes; ++c) {
+      if (strcmp(codes[c], code_str) == 0) { seen = true; break; }
+    }
+    if (!seen) {
+      if (ncodes >= 32) { cap_overflow = true; break; }
+      strncpy(codes[ncodes], code_str, 63);
+      codes[ncodes][63] = '\0';
+      ncodes++;
+    }
+  }
+  fclose(fp);
+  if (cap_overflow) {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] personal_phrases: exceeded test harness capacity (128 rows / 32 codes)\n");
+    return;
+  }
+
+  bool has_vv = false;
+  char vv_top1[128] = {0};
+  for (int c = 0; c < ncodes; ++c) {
+    PersonalPhraseRow group[64];
+    int ng = 0;
+    bool group_overflow = false;
+    for (int i = 0; i < nrows; ++i) {
+      if (strcmp(rows[i].code, codes[c]) == 0) {
+        if (ng >= 64) { group_overflow = true; break; }
+        group[ng++] = rows[i];
+      }
+    }
+    if (group_overflow) {
+      g_fail++;
+      fprintf(stderr, "  [FAIL] personal/%s: exceeded per-code group capacity (64)\n", codes[c]);
+      continue;
+    }
+    qsort(group, (size_t)ng, sizeof(PersonalPhraseRow), cmp_personal_row);
+    if (strcmp(codes[c], "vv") == 0 && ng > 0) {
+      has_vv = true;
+      strncpy(vv_top1, group[0].text, sizeof(vv_top1) - 1);
+    }
+
+    char got[64][128];
+    int ngot = collect_all_pages(sid, codes[c], got, 64);
+    bool exact_vv_prefix = (strncmp(codes[c], "vv", 2) == 0);
+    if (exact_vv_prefix) {
+      if (ngot == ng) {
+        g_pass++;
+      } else {
+        g_fail++;
+        fprintf(stderr, "  [FAIL] personal/%s count: expected=%d got=%d\n", codes[c], ng, ngot);
+      }
+    }
+    for (int i = 0; i < ng; ++i) {
+      if (i < ngot && strcmp(got[i], group[i].text) == 0) {
+        g_pass++;
+      } else {
+        g_fail++;
+        fprintf(stderr, "  [FAIL] personal/%s rank #%d mismatch (got_count=%d)\n", codes[c], i + 1, ngot);
+      }
+    }
+
+    // Spacebar commits top-1 entry cleanly
+    reset_session(sid);
+    char committed[256];
+    type_and_space(sid, codes[c], committed, sizeof(committed));
+    if (strcmp(committed, group[0].text) == 0) {
+      g_pass++;
+    } else {
+      g_fail++;
+      fprintf(stderr, "  [FAIL] personal/%s space-commit mismatch\n", codes[c]);
+    }
+
+    // For multi-entry 'vv', also verify numeric select ('2' -> rank #2) and Page-2 select ('=' + '1' -> rank #6)
+    if (strcmp(codes[c], "vv") == 0 && ng >= 2) {
+      reset_session(sid);
+      char sel2[256] = {0};
+      type_ascii_string(sid, "vv2", 0, sel2, sizeof(sel2));
+      if (strcmp(sel2, group[1].text) == 0) {
+        g_pass++;
+      } else {
+        g_fail++;
+        fprintf(stderr, "  [FAIL] personal/vv select #2 mismatch\n");
+      }
+      api->clear_composition(sid);
+    }
+    if (strcmp(codes[c], "vv") == 0 && ng >= 6) {
+      reset_session(sid);
+      char sel6[256] = {0};
+      type_ascii_string(sid, "vv=1", 0, sel6, sizeof(sel6));
+      if (strcmp(sel6, group[5].text) == 0) {
+        g_pass++;
+      } else {
+        g_fail++;
+        fprintf(stderr, "  [FAIL] personal/vv page-2 select #1 (rank #6) mismatch\n");
+      }
+      api->clear_composition(sid);
+    }
+  }
+
+  if (has_vv) {
+    g_pass++;
+    // Verify enable_completion: false (single 'v' must not surface vv entries) and no-hijack on yx/gm
+    check_not_in_topN(sid, "v", vv_top1, 5, "personal/no-completion-v");
+    check_not_in_topN(sid, "yx", vv_top1, 5, "personal/no-hijack-yx");
+    check_not_in_topN(sid, "gm", vv_top1, 5, "personal/no-hijack-gm");
+  } else {
+    g_fail++;
+    fprintf(stderr, "  [FAIL] personal_phrases: expected at least one 'vv' entry\n");
+  }
+
+  // Everyday English/Chinese/acronym words stay completely unaffected
+  check_top1(sid, "vpn", "VPN", "personal/no-hijack-vpn");
+  check_top1(sid, "vp", "VP", "personal/no-hijack-vp");
+  check_top1(sid, "vllm", "vLLM", "personal/no-hijack-vllm");
+  check_top1(sid, "email", "email", "personal/no-hijack-email");
+  check_top1(sid, "gmail", "购买了", "personal/no-hijack-gmail-zh");
+  check_in_topN(sid, "gmail", "Gmail", 5, "personal/no-hijack-gmail-en");
+  check_top1(sid, "youxiang", "邮箱", "personal/no-hijack-youxiang");
+
+  printf("  [INFO] Personal phrases suite: %d/%d passed\n",
+         (g_pass + g_fail - pp_start) - (g_fail - pp_fail0), (g_pass + g_fail - pp_start));
+}
+
 static void check_commit_top1(RimeSessionId sid, const char *seq, const char *expected, const char *label) {
   reset_session(sid);
   char out[256] = {0};
@@ -3565,6 +3859,9 @@ int main(int argc, char **argv) {
   printf("  [INFO] Domain & no-hijack suite: %d/%d passed\n",
          (g_pass + g_fail - dom_start) - (g_fail - dom_fail0), (g_pass + g_fail - dom_start));
 
+  // --- B2. Personal Phrases (personal_phrases.txt, dynamic & privacy-safe) ---
+  run_personal_phrases_tests(sid, user_dir);
+
   // --- C. Long-Sentence Octagram Grammar Accuracy Tests (wanxiang-lts-zh-hans.gram) ---
   api->destroy_session(sid);
   sid = api->create_session();
@@ -3827,6 +4124,11 @@ CEOF
     else
       pass "Zero 'missing punctuation mapping' warnings in rime.bench logs"
     fi
+    if grep -qE "Error opening db 'personal_phrases'|invalid (metadata|entry).*personal_phrases" "$info_log" "$bench_stderr"; then
+      fail "Detected personal_phrases load/parse warning in rime.bench logs"
+    else
+      pass "Zero personal_phrases load/parse warnings in rime.bench logs"
+    fi
   else
     fail "Missing benchmark log: $info_log"
   fi
@@ -3922,7 +4224,7 @@ print(m.group(1).strip() if m else "")
     while ((wait_cfg < 30)); do
       cfg_ok=true
       cfg_checked=0
-      for sync_cfg in default.custom.yaml rime_ice.schema.yaml custom_phrase.txt squirrel.custom.yaml; do
+      for sync_cfg in default.custom.yaml rime_ice.schema.yaml custom_phrase.txt personal_phrases.txt squirrel.custom.yaml; do
         local src="$RIME_USER_DIR/$sync_cfg"
         local dst="$sync_dir/$install_id/$sync_cfg"
         if [[ -f "$src" && -f "$dst" ]] && cmp -s "$src" "$dst"; then
@@ -3938,7 +4240,7 @@ print(m.group(1).strip() if m else "")
     if [[ "$cfg_ok" == true ]]; then
       pass "RimeSync/$install_id/ matches all $cfg_checked top-level config/phrase files byte-for-byte"
     else
-      for sync_cfg in default.custom.yaml rime_ice.schema.yaml custom_phrase.txt squirrel.custom.yaml; do
+      for sync_cfg in default.custom.yaml rime_ice.schema.yaml custom_phrase.txt personal_phrases.txt squirrel.custom.yaml; do
         local src="$RIME_USER_DIR/$sync_cfg"
         local dst="$sync_dir/$install_id/$sync_cfg"
         if ! { [[ -f "$src" && -f "$dst" ]] && cmp -s "$src" "$dst"; }; then

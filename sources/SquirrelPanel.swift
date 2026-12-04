@@ -324,12 +324,22 @@ final class SquirrelPanel: NSPanel {
         }
       }
 
-      if line.length <= 10 {
+      if line.length <= 10 || (isLinear && line.length <= 32 && !candidate.contains(where: \.isWhitespace)) {
         preventLineBreaks(in: line)
-      } else if candidate.count <= 5 && !candidateSegmentRanges.isEmpty {
-        let firstCharUTF16 = candidate.dropFirst().startIndex.utf16Offset(in: candidate)
-        for range in candidateSegmentRanges where range.length > firstCharUTF16 {
-          line.addAttribute(.noBreak, value: true, range: NSRange(location: range.location + firstCharUTF16, length: range.length - firstCharUTF16))
+      } else {
+        if isLinear, let firstRange = candidateSegmentRanges.first, !candidate.isEmpty {
+          let lineStart = line.string.dropFirst().startIndex.utf16Offset(in: line.string)
+          let firstCharLen = candidate.index(after: candidate.startIndex).utf16Offset(in: candidate)
+          let glueEnd = min(line.length, firstRange.location + firstCharLen)
+          if glueEnd > lineStart {
+            line.addAttribute(.noBreak, value: true, range: NSRange(location: lineStart, length: glueEnd - lineStart))
+          }
+        }
+        if candidate.count <= 5 && !candidateSegmentRanges.isEmpty {
+          let firstCharUTF16 = candidate.dropFirst().startIndex.utf16Offset(in: candidate)
+          for range in candidateSegmentRanges where range.length > firstCharUTF16 {
+            line.addAttribute(.noBreak, value: true, range: NSRange(location: range.location + firstCharUTF16, length: range.length - firstCharUTF16))
+          }
         }
       }
 
